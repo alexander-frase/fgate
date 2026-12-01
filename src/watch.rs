@@ -26,8 +26,9 @@ const HISTORY: usize = 150;
 const PLACE: usize = 20;
 /// From this many columns, the machine, the line and the limits go into a sidebar.
 const WIDE: usize = 122;
-/// The sidebar's width.
+/// The sidebar's width at `WIDE` columns; wider, it takes a quarter of the extra room, up to `SIDEBAR_MAX`.
 const SIDEBAR: usize = 38;
+const SIDEBAR_MAX: usize = 54;
 /// The command column of the recent runs keeps at least this much room; other columns go first.
 const COMMAND_ROOM: usize = 40;
 /// How far back the header counts failed runs.
@@ -295,8 +296,9 @@ impl View {
         let bottom = top + height;
         let wide = cols >= WIDE;
         let left = if wide {
-            let w = inner - SIDEBAR - 2;
-            let side = Area::new(margin + w + 2, top, SIDEBAR, height);
+            let side_w = sidebar_width(cols);
+            let w = inner - side_w - 2;
+            let side = Area::new(margin + w + 2, top, side_w, height);
             self.sidebar(&mut f, config, &state, side);
             Area::new(margin, top, w, height)
         } else {
@@ -809,6 +811,12 @@ fn waiting_row(n: usize, class: Class, e: &Entry, width: usize) -> Spans {
     l.push(ink(AMBER), &format!("{:>7}  ", gate::duration(e.age())));
     l.push(ink(TEXT), &clip(&e.command, width.saturating_sub(l.width)));
     l.done()
+}
+
+/// The sidebar's width for a terminal `cols` wide (at least `WIDE`): it grows by a quarter of the columns past
+/// `WIDE`, so the jobs and recent runs keep most of the extra room.
+fn sidebar_width(cols: usize) -> usize {
+    (SIDEBAR + cols.saturating_sub(WIDE) / 4).min(SIDEBAR_MAX)
 }
 
 /// A place in line in the sidebar, on two rows: number, class, checkout and wait, then the command.
@@ -1398,6 +1406,13 @@ mod tests {
         assert!(!narrow.class && !narrow.peak, "{narrow:?}");
         let middle = RecentColumns::fit(&runs, 100);
         assert!(!middle.class && middle.peak, "{middle:?}");
+    }
+
+    #[test]
+    fn the_sidebar_grows_with_the_terminal_up_to_a_limit() {
+        assert_eq!(sidebar_width(WIDE), SIDEBAR);
+        assert_eq!(sidebar_width(WIDE + 40), SIDEBAR + 10);
+        assert_eq!(sidebar_width(400), SIDEBAR_MAX);
     }
 
     #[test]
