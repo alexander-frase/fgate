@@ -41,9 +41,12 @@ pub struct Config {
     /// After this many minutes a solo run (`fgate --solo`) hands the machine back: it goes on, but others may run
     /// beside it again (0: never).
     pub solo_minutes: u32,
+    /// Lines of each running job's newest output that `fgate watch` shows, fewer when the terminal is too short for
+    /// them (0: none).
+    pub watch_lines: usize,
 }
 
-const KEYS: [&str; 17] = [
+const KEYS: [&str; 18] = [
     "build_slots",
     "gpu_slots",
     "now_slots",
@@ -61,6 +64,7 @@ const KEYS: [&str; 17] = [
     "keep_bins",
     "capture",
     "solo_minutes",
+    "watch_lines",
 ];
 
 impl Config {
@@ -89,6 +93,7 @@ impl Config {
             keep_bins: 1,
             capture: 1,
             solo_minutes: 10,
+            watch_lines: 3,
         };
         let file = c.file();
         match std::fs::read_to_string(&file) {
@@ -117,6 +122,9 @@ impl Config {
                 }
                 if !text.contains("solo_minutes") {
                     more += &c.solo_text();
+                }
+                if !text.contains("watch_lines") {
+                    more += &c.watch_text();
                 }
                 if !more.is_empty() {
                     let gap = if text.ends_with('\n') { "" } else { "\n" };
@@ -179,6 +187,7 @@ impl Config {
             "keep_bins" => self.keep_bins = n.min(1),
             "capture" => self.capture = n.min(1),
             "solo_minutes" => self.solo_minutes = n,
+            "watch_lines" => self.watch_lines = n as usize,
             // A setting from a newer fgate, or a typo.
             _ => warn(&format!("unknown setting {key}")),
         }
@@ -249,6 +258,15 @@ impl Config {
         )
     }
 
+    fn watch_text(&self) -> String {
+        format!(
+            "# How many of the newest lines of each running job's output `fgate watch` shows, fewer when the terminal\n\
+             # is too short for them (0 = none):\n\
+             watch_lines = {}\n",
+            self.watch_lines
+        )
+    }
+
     fn write_default(&self, file: &Path) {
         let text = format!(
             "# fgate settings for this machine (https://github.com/alexander-frase/fgate). Every agent reads this file,\n\
@@ -264,7 +282,7 @@ impl Config {
              # Each gated command's memory ceiling in GB, everything it starts together (0 = none):\n\
              mem_gb = {}\n\
              # A second command waits while less than this many GB are free:\n\
-             min_free_gb = {}\n{}{}{}{}{}{}",
+             min_free_gb = {}\n{}{}{}{}{}{}{}",
             self.build_slots,
             self.gpu_slots,
             self.jobs,
@@ -276,7 +294,8 @@ impl Config {
             self.switch_text(),
             self.keep_text(),
             self.capture_text(),
-            self.solo_text()
+            self.solo_text(),
+            self.watch_text()
         );
         let _ = std::fs::create_dir_all(&self.dir);
         let _ = std::fs::write(file, text);

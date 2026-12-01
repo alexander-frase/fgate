@@ -172,13 +172,23 @@ impl Kept {
         })
     }
 
-    /// The newest line with something on it, for `fgate watch`.
-    pub fn latest(&self) -> Option<&str> {
-        self.current
+    /// The newest `n` lines with something on them, oldest first, without the indent they share, for `fgate watch`.
+    pub fn newest(&self, n: usize) -> Vec<&str> {
+        let mut lines: Vec<&str> = self
+            .current
             .iter()
             .chain(self.lines.iter().rev())
             .map(|l| l.trim_end())
-            .find(|l| !l.trim().is_empty())
+            .filter(|l| !l.is_empty())
+            .take(n)
+            .collect();
+        lines.reverse();
+        let indent = lines
+            .iter()
+            .map(|l| l.len() - l.trim_start_matches(' ').len())
+            .min()
+            .unwrap_or(0);
+        lines.iter().map(|l| &l[indent..]).collect()
     }
 
     /// The number of the first complete line here, counted from the command's first.
@@ -672,13 +682,29 @@ mod tests {
         assert_eq!(k.lines, ["err", "two"]);
         assert_eq!(k.current, ["three"]);
         assert_eq!(k.first(), 1);
-        assert_eq!(k.latest(), Some("three"));
+        assert_eq!(k.newest(1), ["three"]);
+        assert_eq!(k.newest(3), ["err", "two", "three"]);
+        assert!(k.newest(0).is_empty());
 
         for i in 0..KEEP_LINES + 10 {
             t.feed(1, format!("line {i}\n").as_bytes());
         }
         assert_eq!(t.lines.len(), KEEP_LINES);
         assert_eq!(t.total, 3 + KEEP_LINES as u64 + 10);
+    }
+
+    #[test]
+    fn the_newest_lines_skip_empty_ones_and_lose_only_the_indent_they_share() {
+        let mut t = Tail::default();
+        t.feed(
+            0,
+            b"old\n   Compiling a\n\n    Finished b\n  \n     Running c\n",
+        );
+        let k = Kept::parse(&t.text(10)).unwrap();
+        assert_eq!(k.newest(1), ["Running c"]);
+        assert_eq!(k.newest(3), ["Compiling a", " Finished b", "  Running c"]);
+        let none = Kept::parse(&Tail::default().text(10)).unwrap();
+        assert!(none.newest(3).is_empty());
     }
 
     #[test]
@@ -689,7 +715,7 @@ mod tests {
         }
         assert!(t.partial[0].len() <= 16 * 1024);
         let k = Kept::parse(&t.text(10)).unwrap();
-        assert_eq!(k.latest(), Some("progress 4999"));
+        assert_eq!(k.newest(3), ["progress 4999"]);
     }
 
     #[test]

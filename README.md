@@ -92,7 +92,7 @@ Keep solo runs short, and never use them for builds: every other agent waits whi
 
 An agent's command writes its output into the agent's shell, where nobody else sees it. When fgate's own output goes
 to a pipe or a file like that, fgate passes the command's output on unchanged and keeps its last 200 lines in its
-folder. `fgate watch` shows each running job's newest line under it, and `fgate peek` follows one:
+folder. `fgate watch` shows each running job's newest lines under it (`watch_lines`, 3), and `fgate peek` follows one:
 
 ```text
 $ fgate peek geothermal
@@ -251,6 +251,7 @@ waiting command reads it again when it changes. `fgate status` shows where the f
 | `keep_bins`         | 1                   | copy a shared build's executables into the checkout's `target/fgate-bin/` (0 = off) |
 | `capture`           | 1                   | keep a job's last output lines for `peek` and `watch`, unless it goes to a terminal (0 = off) |
 | `solo_minutes`      | 10                  | a `--solo` run hands the machine back after this many minutes (0 = never) |
+| `watch_lines`       | 3                   | output lines `watch` shows under each running job, fewer when the terminal is too short (0 = none) |
 
 Any setting can be overridden for one command with an environment variable such as `FGATE_MEM_GB=16`.
 `FGATE_DIR` points fgate at another folder, for trying it out without touching the real line.
