@@ -1,6 +1,6 @@
 //! `fgate watch`: a live view of the gate in the terminal. Who holds each slot, what its job uses and its newest
-//! line of output, who waits, the machine's memory and CPU, and the last commands that ran. It only reads what the
-//! gate keeps on disk, so it can be started and stopped at any time without touching anyone's place.
+//! lines of output (`watch_lines`), who waits, the machine's memory and CPU, and the last commands that ran. It only
+//! reads what the gate keeps on disk, so it can be started and stopped at any time without touching anyone's place.
 //!
 //! The screen is drawn as panels on a dark background, under a header that sums up the gate in a few chips (how
 //! many run and wait, free memory, recent failures). From `WIDE` columns the jobs and the recent runs fill a column
@@ -32,6 +32,10 @@ const SIDEBAR: usize = 38;
 const COMMAND_ROOM: usize = 40;
 /// How far back the header counts failed runs.
 const FAILED_WITHIN: u64 = 600;
+/// The rows of the recent runs' panel (a heading, three runs, its border) that the jobs' output lines leave free.
+const RECENT_ROOM: usize = 6;
+/// The rows of a running job without its output: who, the command, what it uses.
+const JOB_ROWS: usize = 3;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 type Rgb = (u8, u8, u8);
@@ -311,12 +315,43 @@ impl View {
         };
         let w = left.w - 4;
 
+        // Each running job's newest lines, and how many of them there is room for beside everything else.
+        let outputs: Vec<Vec<Option<output::Kept>>> = state
+            .slots
+            .iter()
+            .map(|(class, holders)| {
+                let kept = |(i, e): (usize, &Option<Entry>)| {
+                    e.as_ref().and_then(|e| output::kept(config, *class, i, e))
+                };
+                holders.iter().enumerate().map(kept).collect()
+            })
+            .collect();
+        let has: Vec<usize> = outputs
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|k| k.newest(config.watch_lines).len())
+            .collect();
+        let mut others = RECENT_ROOM;
+        for (class, holders) in &state.slots {
+            let taken = holders.iter().filter(|h| h.is_some()).count();
+            let sometimes = sometimes(*class);
+            if taken > 0 || !sometimes {
+                let free = usize::from(!sometimes && taken < holders.len());
+                others += 2 + taken * JOB_ROWS + free;
+            }
+        }
+        if !wide {
+            others += 2 + state.waiting.len();
+        }
+        let lines = lines_each(config.watch_lines, &has, left.h.saturating_sub(others));
+
         // A panel for each kind of slot (`now` and `solo` only while one runs); the line too when there is no
         // sidebar.
         let mut panels: Vec<(&str, Spans, Rows)> = Vec::new();
-        for (class, holders) in &state.slots {
+        for ((class, holders), kept) in state.slots.iter().zip(&outputs) {
             let taken = holders.iter().filter(|h| h.is_some()).count();
-            let sometimes = matches!(class, Class::Now | Class::Solo);
+            let sometimes = sometimes(*class);
             if sometimes && taken == 0 {
                 continue;
             }
@@ -326,8 +361,7 @@ impl View {
                 let Some(e) = holder else {
                     continue;
                 };
-                let latest =
-                    output::kept(config, *class, i, e).and_then(|k| k.latest().map(str::to_string));
+                let newest = kept[i].as_ref().map_or(Vec::new(), |k| k.newest(lines));
                 let mem_gb = config.mem_gb_for(*class);
                 let ceiling = if mem_gb > 0 {
                     mem_gb as u64 * (1 << 30)
@@ -339,7 +373,7 @@ impl View {
                     .and_then(|u| self.job_cpu((e.place.clone(), e.since), u.cpu));
                 let bg = if stripe { STRIPE } else { PANEL };
                 stripe = !stripe;
-                for row in holder_rows(e, i, tick, ceiling, share, latest.as_deref(), w) {
+                for row in holder_rows(e, i, tick, ceiling, share, &newest, w) {
                     rows.push((row, bg));
                 }
             }
@@ -677,15 +711,30 @@ fn free_row(holders: &[Option<Entry>], width: usize) -> Option<Spans> {
     Some(l.done())
 }
 
-/// A slot's holder: who and how long, the command, what its job uses, and its newest line of output when kept.
-/// The figures sit next to the name; the command and the output line take the width.
+/// Whether a kind of slot has a panel only while one of its slots is taken.
+fn sometimes(class: Class) -> bool {
+    matches!(class, Class::Now | Class::Solo)
+}
+
+/// How many output lines each job shows: `want`, or fewer so that all jobs' lines fit in `room` rows, but at least
+/// one unless none are wanted. `has` is how many each job has to show, at most `want`.
+fn lines_each(want: usize, has: &[usize], room: usize) -> usize {
+    let most = has.iter().copied().max().unwrap_or(0).min(want);
+    (1..=most)
+        .rev()
+        .find(|&n| has.iter().map(|&h| h.min(n)).sum::<usize>() <= room)
+        .unwrap_or(want.min(1))
+}
+
+/// A slot's holder: who and how long, the command, what its job uses, and its newest lines of output when kept.
+/// The figures sit next to the name; the command and the output lines take the width.
 fn holder_rows(
     e: &Entry,
     index: usize,
     tick: usize,
     ceiling: u64,
     share: Option<f64>,
-    latest: Option<&str>,
+    newest: &[&str],
     width: usize,
 ) -> Vec<Spans> {
     let mut rows = Vec::new();
@@ -739,13 +788,10 @@ fn holder_rows(
         }
     }
 
-    if let Some(latest) = latest {
+    for (i, line) in newest.iter().enumerate() {
         let mut l = Line::new(width);
-        l.push(ink(MUTED), "  › ");
-        l.push(
-            ink(MUTED),
-            &clip(latest.trim_start(), width.saturating_sub(4)),
-        );
+        l.push(ink(MUTED), if i == 0 { "  › " } else { "    " });
+        l.push(ink(MUTED), &clip(line, width.saturating_sub(4)));
         rows.push(l.done());
     }
     rows
@@ -1408,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn holder_rows_keep_the_figures_together_and_show_the_newest_line() {
+    fn holder_rows_keep_the_figures_together_and_show_the_newest_lines() {
         let e = Entry {
             since: gate::now() - 61,
             pid: 1,
@@ -1428,13 +1474,13 @@ mod tests {
                 0,
                 16 << 30,
                 Some(0.11),
-                Some("   Compiling bevy_render v0.15.1"),
+                &["Compiling bevy_render v0.15.1", " Finished", "  Running x"],
                 width,
             )
             .iter()
             .map(shown)
             .collect();
-            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.len(), JOB_ROWS + 3);
             for row in &rows {
                 assert!(width_of(row) <= width, "{width}: {row}");
             }
@@ -1445,10 +1491,24 @@ mod tests {
                 rows[0]
             );
             assert_eq!(rows[3], "  › Compiling bevy_render v0.15.1");
+            assert_eq!(rows[4], "     Finished");
+            assert_eq!(rows[5], "      Running x");
         }
-        let wide = holder_rows(&e, 0, 0, 16 << 30, None, None, 206);
-        assert_eq!(wide.len(), 3);
+        let wide = holder_rows(&e, 0, 0, 16 << 30, None, &[], 206);
+        assert_eq!(wide.len(), JOB_ROWS);
         assert_eq!(shown(&wide[1]), format!("  {LONG}"));
+    }
+
+    #[test]
+    fn jobs_show_fewer_lines_when_the_terminal_is_short() {
+        assert_eq!(lines_each(3, &[3, 3], 6), 3);
+        assert_eq!(lines_each(3, &[3, 3], 5), 2);
+        // A job with less to show leaves its room to the others.
+        assert_eq!(lines_each(3, &[3, 1], 4), 3);
+        // Never fewer than one, unless none are wanted.
+        assert_eq!(lines_each(3, &[3, 3], 0), 1);
+        assert_eq!(lines_each(0, &[0, 0], 9), 0);
+        assert_eq!(lines_each(usize::MAX, &[200], 50), 50);
     }
 
     #[test]

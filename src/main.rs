@@ -61,7 +61,8 @@ meanwhile. A gated command that is not cargo (a script) gets fgate's `cargo` fir
 cargo it runs gets the same clean and keep. After `cargo publish` or `cargo package`, the workspace's packages are
 cleaned, so the next build compiles the real sources, not the copy the verify step built.
 When fgate's output goes to a pipe or file (an agent's shell), the command's output is passed on unchanged and its
-last lines are kept for `fgate peek` and `fgate watch` (capture).
+last lines are kept for `fgate peek` and `fgate watch` (capture), which shows each running job's newest lines
+(watch_lines).
 Settings: config.txt in fgate's folder (`fgate status` shows where), or FGATE_* environment variables.";
 
 /// Set for everything fgate runs: a gated command that starts another `fgate …` already holds a slot.
