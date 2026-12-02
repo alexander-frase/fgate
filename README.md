@@ -16,7 +16,7 @@ fgate --gpu my_game.exe --shots     waits for the GPU slot (games, renderers, sc
 fgate --now cargo publish           skips the line: small commands, within a small memory ceiling
 fgate --solo my_game.exe --bench    alone on the machine: a performance measurement, while nothing else runs
 fgate status                        who holds the slots, who is waiting
-fgate watch                         the same, live: memory, CPU, each job's usage and output, recent runs
+fgate watch                         the same, live: memory, CPU, each job's usage and output, recent runs, stats
 fgate peek [name]                   a running job's output as it comes, or how a finished run ended
 fgate hook [options]                an agent hook (Claude Code, Copilot) that refuses cargo and C++ builds without fgate
 ```
@@ -217,8 +217,10 @@ sources, not the packaged copy
   that in Conan's `global.conf` to match.)
 - **Night limits.** Between `night_from` and `night_until` (local time) stricter limits apply, for agents that
   keep working while nobody watches.
-- **History.** Finished commands are logged to `history.log` in fgate's folder (last 300). `fgate watch`
-  shows them with run time, peak memory, time waited and exit code.
+- **History.** Finished commands are logged to `history.log` in fgate's folder (at least the last 4000). `fgate
+  watch` shows them with run time, peak memory, time waited and exit code, and sums up the last 24 hours in a
+  stats panel: runs and failures, how busy the slots were, each class's average and median run time and wait,
+  the longest run, the most memory and the busiest checkout.
 
 ## Settings
 
