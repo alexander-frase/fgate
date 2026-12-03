@@ -13,9 +13,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
 };
 use windows_sys::Win32::System::Console::{
-    CONSOLE_SCREEN_BUFFER_INFO, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
-    GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
-    SetConsoleMode,
+    CONSOLE_SCREEN_BUFFER_INFO, ENABLE_EXTENDED_FLAGS, ENABLE_INSERT_MODE, ENABLE_MOUSE_INPUT,
+    ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    ENABLE_WINDOW_INPUT, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, INPUT_RECORD,
+    KEY_EVENT, MOUSE_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCtrlHandler, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::JobObjects::{
@@ -35,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::Usage;
+use crate::watch::input::{Event, Key};
 
 pub struct Job(HANDLE);
 
@@ -352,6 +355,195 @@ pub fn catch_quit() {
             SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
         }
         SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    }
+}
+
+/// The console's keyboard and mouse for `fgate watch`: keys come one by one, not line by line, and the mouse's
+/// clicks and wheel come as events too. Dropping it gives the console back as it was.
+pub struct Terminal {
+    input: HANDLE,
+    saved: u32,
+    pub events: std::sync::mpsc::Receiver<Event>,
+}
+
+/// The console's handle, for the thread that reads from it.
+struct Input(HANDLE);
+
+// SAFETY: a console handle is a kernel handle; any thread may read from it.
+unsafe impl Send for Input {}
+
+/// Keys and the mouse without the mouse: Ctrl+C stays a signal, and the window changing its size is told.
+const KEYS_MODE: u32 = ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT | ENABLE_PROCESSED_INPUT;
+
+impl Terminal {
+    /// None when fgate's input is not a console (a pipe, a file): `fgate watch` then only shows.
+    pub fn open() -> Option<Terminal> {
+        // SAFETY: plain console calls on this process's own input handle.
+        let (input, saved) = unsafe {
+            let input = GetStdHandle(STD_INPUT_HANDLE);
+            let mut saved = 0;
+            if GetConsoleMode(input, &mut saved) == 0 {
+                return None;
+            }
+            // Extended flags without quick edit: the console would keep the mouse for selecting text.
+            if SetConsoleMode(input, KEYS_MODE | ENABLE_MOUSE_INPUT) == 0 {
+                return None;
+            }
+            (input, saved)
+        };
+        let (send, events) = std::sync::mpsc::channel();
+        let from = Input(input);
+        std::thread::spawn(move || read_console(from, send));
+        Some(Terminal {
+            input,
+            saved,
+            events,
+        })
+    }
+
+    /// Takes the mouse, or gives it back to the terminal (to select text with).
+    pub fn mouse(&self, on: bool) {
+        let mode = if on {
+            KEYS_MODE | ENABLE_MOUSE_INPUT
+        } else {
+            KEYS_MODE | ENABLE_QUICK_EDIT_MODE
+        };
+        // SAFETY: as in open.
+        unsafe { SetConsoleMode(self.input, mode) };
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        // A console only says whether quick edit is on once someone has set its extended flags. When nobody had,
+        // it is as Windows starts it: quick edit and insert on.
+        let mode = if self.saved & ENABLE_EXTENDED_FLAGS == 0 {
+            self.saved | ENABLE_EXTENDED_FLAGS | ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE
+        } else {
+            self.saved
+        };
+        // SAFETY: as in open.
+        unsafe { SetConsoleMode(self.input, mode) };
+    }
+}
+
+/// Reads the console's records and passes on what they mean, until nobody listens any more.
+fn read_console(input: Input, send: std::sync::mpsc::Sender<Event>) {
+    let mut left_down = false;
+    loop {
+        // SAFETY: INPUT_RECORD is plain data; the call fills at most as many as the buffer holds.
+        let mut records: [INPUT_RECORD; 32] = unsafe { std::mem::zeroed() };
+        let mut n = 0;
+        // SAFETY: a live handle and a buffer of the length given.
+        if unsafe { ReadConsoleInputW(input.0, records.as_mut_ptr(), 32, &mut n) } == 0 {
+            return;
+        }
+        for record in &records[..n as usize] {
+            for event in events_of(record, &mut left_down) {
+                if send.send(event).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The virtual keys `fgate watch` knows (`VK_*`, which windows-sys keeps behind another feature).
+mod vk {
+    pub const BACK: u16 = 0x08;
+    pub const TAB: u16 = 0x09;
+    pub const RETURN: u16 = 0x0D;
+    pub const ESCAPE: u16 = 0x1B;
+    pub const PRIOR: u16 = 0x21;
+    pub const NEXT: u16 = 0x22;
+    pub const END: u16 = 0x23;
+    pub const HOME: u16 = 0x24;
+    pub const LEFT: u16 = 0x25;
+    pub const UP: u16 = 0x26;
+    pub const RIGHT: u16 = 0x27;
+    pub const DOWN: u16 = 0x28;
+    pub const DELETE: u16 = 0x2E;
+}
+
+/// `dwControlKeyState`: Shift, and either Ctrl or Alt.
+const SHIFT: u32 = 0x0010;
+const CTRL_OR_ALT: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008;
+/// `dwEventFlags` of a mouse record.
+const MOUSE_MOVED: u32 = 0x0001;
+const DOUBLE_CLICK: u32 = 0x0002;
+const MOUSE_WHEELED: u32 = 0x0004;
+const LEFT_BUTTON: u32 = 0x0001;
+
+/// What one console record means: a key going down (as often as it repeats), the left button going down, the
+/// wheel, or the window's new size. `left_down` remembers the left button between records.
+fn events_of(record: &INPUT_RECORD, left_down: &mut bool) -> Vec<Event> {
+    match record.EventType as u32 {
+        KEY_EVENT => {
+            // SAFETY: the record's type says which part of the union is filled.
+            let key = unsafe { record.Event.KeyEvent };
+            if key.bKeyDown == 0 {
+                return Vec::new();
+            }
+            // SAFETY: both parts of the union are plain numbers.
+            let c = unsafe { key.uChar.UnicodeChar };
+            let shift = key.dwControlKeyState & SHIFT != 0;
+            let k = match key.wVirtualKeyCode {
+                vk::UP => Key::Up,
+                vk::DOWN => Key::Down,
+                vk::LEFT => Key::Left,
+                vk::RIGHT => Key::Right,
+                vk::RETURN => Key::Enter,
+                vk::ESCAPE => Key::Esc,
+                vk::BACK => Key::Backspace,
+                vk::TAB if shift => Key::BackTab,
+                vk::TAB => Key::Tab,
+                vk::PRIOR => Key::PageUp,
+                vk::NEXT => Key::PageDown,
+                vk::HOME => Key::Home,
+                vk::END => Key::End,
+                vk::DELETE => Key::Delete,
+                _ => match char::from_u32(c as u32) {
+                    // AltGr, which types characters such as `@` and `/` on some keyboards, says Ctrl and Alt.
+                    Some(c) if !c.is_control() => Key::Char(c),
+                    _ => return Vec::new(),
+                },
+            };
+            // Ctrl or Alt with a key that is no character is not that key.
+            if !matches!(k, Key::Char(_)) && key.dwControlKeyState & CTRL_OR_ALT != 0 {
+                return Vec::new();
+            }
+            vec![Event::Key(k); key.wRepeatCount.max(1) as usize]
+        }
+        MOUSE_EVENT => {
+            // SAFETY: as above.
+            let mouse = unsafe { record.Event.MouseEvent };
+            let at = mouse.dwMousePosition;
+            let (x, y) = (at.X.max(0) as usize, at.Y.max(0) as usize);
+            let left = mouse.dwButtonState & LEFT_BUTTON != 0;
+            match mouse.dwEventFlags {
+                MOUSE_WHEELED => {
+                    // The turn is the high half of the button state, signed: away from the user is up.
+                    let up = (mouse.dwButtonState >> 16) as i16 > 0;
+                    vec![Event::Wheel { x, y, up }]
+                }
+                0 | DOUBLE_CLICK => {
+                    let pressed = left && (!*left_down || mouse.dwEventFlags == DOUBLE_CLICK);
+                    *left_down = left;
+                    if pressed {
+                        vec![Event::Click { x, y }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                flags if flags & MOUSE_MOVED != 0 => {
+                    *left_down = left;
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            }
+        }
+        WINDOW_BUFFER_SIZE_EVENT => vec![Event::Resize],
+        _ => Vec::new(),
     }
 }
 

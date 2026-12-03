@@ -3,13 +3,16 @@
 
 use std::time::Duration;
 
+use super::input::Key;
 use super::screen::*;
 use super::stats::{Stats, busy, stats_row, stats_rows};
-use super::{HISTORY, State, View};
+use super::{HISTORY, Snapshot, Target, View};
 use crate::config::Config;
-use crate::gate::{self, CLASSES, Class, Done, Entry};
-use crate::output;
+use crate::gate::{self, Class, Done, Entry};
 use crate::sys as job;
+
+/// Rows of a panel that stand for something that can be selected: the first row, how many, and what.
+type Mark = (usize, usize, Target);
 
 /// The widest checkout-name column.
 const PLACE: usize = 20;
@@ -31,37 +34,18 @@ const JOB_ROWS: usize = 3;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 impl View {
-    pub(super) fn draw_with(
+    /// The overview's frame, from what the gate holds now and the history (newest first).
+    pub(super) fn overview(
         &mut self,
-        config: &Config,
+        snap: &Snapshot,
         tick: usize,
         cols: usize,
         rows: usize,
         history: &[Done],
     ) -> Frame {
+        let config = &snap.config;
         let mut f = Frame::new(cols, rows);
-        let slots: Vec<(Class, Vec<Option<Entry>>)> = CLASSES
-            .iter()
-            .map(|&c| (c, gate::slots(config, c)))
-            .collect();
-        let waiting: Vec<(Class, Entry)> = CLASSES
-            .iter()
-            .flat_map(|&c| gate::line(config, c).into_iter().map(move |e| (c, e)))
-            .collect();
-        let running = slots
-            .iter()
-            .map(|(_, s)| s.iter().filter(|h| h.is_some()).count())
-            .sum::<usize>();
-        let (total, free) = job::memory();
-        let low = free < config.min_free_gb as u64 * (1 << 30);
-        let state = State {
-            held: !waiting.is_empty() && low && (config.night || running > 0),
-            slots,
-            waiting,
-            total,
-            free,
-            low,
-        };
+        let running = snap.running();
         let now = gate::now();
         let failed = history
             .iter()
@@ -82,7 +66,7 @@ impl View {
         l.push(ink(pulse), "◆ ");
         l.push(bold(ACCENT), "fgate");
         l.push(ink(TEXT), "   ");
-        for (ink, text) in summary(running, state.waiting.len(), free, low, failed) {
+        for (ink, text) in summary(running, snap.waiting.len(), snap.free, snap.low, failed) {
             l.push(ink, &text);
         }
         let (h, m, s) = job::local_time();
@@ -101,25 +85,15 @@ impl View {
         ]);
         f.spans(margin, 1, inner, &l.done());
 
-        // Footer: what else there is, the version, and where the settings are.
-        let mut l = Line::new(inner);
-        for (key, what) in [
-            ("fgate peek <name>", "follow a job's output"),
-            ("fgate status", "print it once"),
-            ("Ctrl+C", "close"),
-        ] {
-            l.push(KEYCAP, &format!(" {key} "));
-            l.push(ink(MUTED), &format!(" {what}    "));
-        }
-        let version = format!("fgate {}", env!("CARGO_PKG_VERSION"));
-        if l.width + width_of(&version) <= inner {
-            l.right(ink(MUTED), &version);
-        }
-        f.spans(margin, rows - 2, inner, &l.done());
-        let settings = format!("settings  {}", config.file().display());
-        if width_of(&settings) <= inner {
-            f.spans(margin, rows - 1, inner, &[(ink(MUTED), settings)]);
-        }
+        self.footer(
+            &mut f,
+            config,
+            &[
+                ("↑↓", Key::Down, "select"),
+                ("?", Key::Char('?'), "keys"),
+                ("q", Key::Char('q'), "close"),
+            ],
+        );
 
         // The body, between them.
         let top = 3;
@@ -130,16 +104,11 @@ impl View {
             let side_w = sidebar_width(cols);
             let w = inner - side_w - 2;
             let side = Area::new(margin + w + 2, top, side_w, height);
-            self.sidebar(&mut f, config, &state, &stats, history, side);
+            self.sidebar(&mut f, snap, &stats, history, side);
             Area::new(margin, top, w, height)
         } else {
-            let used = self.machine_across(
-                &mut f,
-                config,
-                &state,
-                &stats,
-                Area::new(margin, top, inner, height),
-            );
+            let used =
+                self.machine_across(&mut f, snap, &stats, Area::new(margin, top, inner, height));
             Area::new(
                 margin,
                 top + used + 1,
@@ -149,25 +118,16 @@ impl View {
         };
         let w = left.w - 4;
 
-        // Each running job's newest lines, and how many of them there is room for beside everything else.
-        let outputs: Vec<Vec<Option<output::Kept>>> = state
-            .slots
-            .iter()
-            .map(|(class, holders)| {
-                let kept = |(i, e): (usize, &Option<Entry>)| {
-                    e.as_ref().and_then(|e| output::kept(config, *class, i, e))
-                };
-                holders.iter().enumerate().map(kept).collect()
-            })
-            .collect();
-        let has: Vec<usize> = outputs
+        // How many of each running job's newest lines there is room for beside everything else.
+        let has: Vec<usize> = snap
+            .outputs
             .iter()
             .flatten()
             .flatten()
             .map(|k| k.newest(config.watch_lines).len())
             .collect();
         let mut others = RECENT_ROOM;
-        for (class, holders) in &state.slots {
+        for (class, holders) in &snap.slots {
             let taken = holders.iter().filter(|h| h.is_some()).count();
             let sometimes = sometimes(*class);
             if taken > 0 || !sometimes {
@@ -176,20 +136,21 @@ impl View {
             }
         }
         if !wide {
-            others += 2 + state.waiting.len();
+            others += 2 + snap.waiting.len();
         }
         let lines = lines_each(config.watch_lines, &has, left.h.saturating_sub(others));
 
         // A panel for each kind of slot (`now` and `solo` only while one runs); the line too when there is no
         // sidebar.
-        let mut panels: Vec<(&str, Spans, Rows)> = Vec::new();
-        for ((class, holders), kept) in state.slots.iter().zip(&outputs) {
+        let mut panels: Vec<(&str, Spans, Rows, Vec<Mark>)> = Vec::new();
+        for ((class, holders), kept) in snap.slots.iter().zip(&snap.outputs) {
             let taken = holders.iter().filter(|h| h.is_some()).count();
             let sometimes = sometimes(*class);
             if sometimes && taken == 0 {
                 continue;
             }
             let mut rows = Rows::new();
+            let mut marks = Vec::new();
             let mut stripe = false;
             for (i, holder) in holders.iter().enumerate() {
                 let Some(e) = holder else {
@@ -200,16 +161,25 @@ impl View {
                 let ceiling = if mem_gb > 0 {
                     mem_gb as u64 * (1 << 30)
                 } else {
-                    total
+                    snap.total
                 };
                 let share = e
                     .usage
                     .and_then(|u| self.job_cpu((e.place.clone(), e.since), u.cpu));
-                let bg = if stripe { STRIPE } else { PANEL };
+                let target = Target::job(*class, i, e);
+                let bg = if self.selected.as_ref() == Some(&target) {
+                    SELECT
+                } else if stripe {
+                    STRIPE
+                } else {
+                    PANEL
+                };
                 stripe = !stripe;
+                let first = rows.len();
                 for row in holder_rows(e, i, tick, ceiling, share, &newest, w) {
                     rows.push((row, bg));
                 }
+                marks.push((first, rows.len() - first, target));
             }
             if !sometimes {
                 if let Some(row) = free_row(holders, w) {
@@ -221,7 +191,7 @@ impl View {
                 format!("{taken}/{} busy", holders.len()),
             )];
             if *class == Class::Solo {
-                status.push(if gate::handed_back(config) {
+                status.push(if snap.handed_back {
                     (ink(MUTED), " · handed back, others run beside it".into())
                 } else {
                     (
@@ -230,47 +200,74 @@ impl View {
                     )
                 });
             }
-            let waiters = state.waiting.iter().filter(|(c, _)| c == class).count();
+            let waiters = snap.waiting.iter().filter(|(c, _)| c == class).count();
             if waiters > 0 {
                 status.push((ink(AMBER), format!(" · {waiters} waiting")));
             }
-            panels.push((class.name(), status, rows));
+            panels.push((class.name(), status, rows, marks));
         }
         if !wide {
-            let queue = state
-                .waiting
-                .iter()
-                .enumerate()
-                .map(|(n, (class, e))| (waiting_row(n, *class, e, w), PANEL))
-                .collect();
-            panels.push(("line", line_status(&state, config), queue));
+            let mut queue = Rows::new();
+            let mut marks = Vec::new();
+            for (n, (class, e)) in snap.waiting.iter().enumerate() {
+                let target = Target::waiter(e);
+                let bg = if self.selected.as_ref() == Some(&target) {
+                    SELECT
+                } else {
+                    PANEL
+                };
+                queue.push((waiting_row(n, *class, e, w), bg));
+                marks.push((n, 1, target));
+            }
+            panels.push(("line", line_status(snap), queue, marks));
         }
 
         // One gap row between panels when there is room to spare for the recent runs.
-        let wanted: usize = panels.iter().map(|(_, _, r)| r.len() + 2).sum();
+        let wanted: usize = panels.iter().map(|(_, _, r, _)| r.len() + 2).sum();
         let gap = usize::from(wanted + panels.len() + 6 <= left.h);
         let mut y = left.y;
-        for (title, status, rows) in &panels {
+        for (title, status, rows, marks) in &panels {
             let room = bottom.saturating_sub(y);
             if room < 2 {
                 break;
             }
             let h = (rows.len() + 2).min(room);
-            f.panel(Area::new(left.x, y, left.w, h), title, status, ACCENT, rows);
+            let area = Area::new(left.x, y, left.w, h);
+            f.panel(area, title, status, ACCENT, rows);
+            self.mark(&mut f, area, marks);
             y += h + gap;
         }
 
-        // What ran last, as much as fits.
+        // What ran last, as much as fits; it scrolls to the selected run, and by the wheel.
+        self.recent_area = None;
         let room = bottom.saturating_sub(y);
         if room >= 4 {
-            let done = &history[..history.len().min(room - 3)];
+            let fit = room - 3;
+            let chosen = match &self.selected {
+                Some(Target::Run(id)) => self.run_ids.iter().position(|i| i == id),
+                _ => None,
+            };
+            if let (Some(i), true) = (chosen, self.reveal) {
+                if i < self.recent_from {
+                    self.recent_from = i;
+                } else if i >= self.recent_from + fit {
+                    self.recent_from = i + 1 - fit;
+                }
+            }
+            self.recent_from = self.recent_from.min(history.len().saturating_sub(fit));
+            let from = self.recent_from;
+            let done = &history[from..history.len().min(from + fit)];
             let cols = RecentColumns::fit(done, w);
             let mut rows = vec![(recent_heading(&cols, w), PANEL)];
+            let mut marks = Vec::new();
             if done.is_empty() {
                 rows.push((vec![(ink(MUTED), "nothing yet".to_string())], PANEL));
             }
             for (i, d) in done.iter().enumerate() {
-                let bg = if d.code != 0 {
+                let target = Target::Run(self.run_ids[from + i]);
+                let bg = if self.selected.as_ref() == Some(&target) {
+                    SELECT
+                } else if d.code != 0 {
                     blend(RED, PANEL, 0.12)
                 } else if i % 2 == 1 {
                     STRIPE
@@ -278,30 +275,51 @@ impl View {
                     PANEL
                 };
                 rows.push((recent_row(d, now, &cols, w), bg));
+                marks.push((1 + i, 1, target));
             }
-            let status = vec![(ink(MUTED), format!("{} runs", done.len()))];
+            let status = if from == 0 {
+                format!("{} runs", done.len())
+            } else {
+                format!("{}–{} of {}", from + 1, from + done.len(), history.len())
+            };
+            let status = vec![(ink(MUTED), status)];
             let h = (rows.len() + 2).min(room);
-            f.panel(
-                Area::new(left.x, y, left.w, h),
-                "recent",
-                &status,
-                ACCENT,
-                &rows,
-            );
+            let area = Area::new(left.x, y, left.w, h);
+            f.panel(area, "recent", &status, ACCENT, &rows);
+            self.mark(&mut f, area, &marks);
+            self.recent_area = Some(area);
         }
         f
+    }
+
+    /// The rows of a panel drawn in `a` that stand for something: a click there selects it, and the selected one
+    /// gets a bar at its left edge.
+    fn mark(&self, f: &mut Frame, a: Area, marks: &[Mark]) {
+        for (first, n, target) in marks {
+            let shown = a.h.saturating_sub(2 + first).min(*n);
+            if shown == 0 {
+                continue;
+            }
+            let rows = Area::new(a.x + 1, a.y + 1 + first, a.w - 2, shown);
+            if self.selected.as_ref() == Some(target) {
+                for y in rows.y..rows.y + rows.h {
+                    f.put(rows.x, y, '▌', ink(ACCENT));
+                }
+            }
+            f.hit(rows, target.clone());
+        }
     }
 
     /// The sidebar: the machine's memory and CPU with their history, the line, the stats, then the limits.
     fn sidebar(
         &mut self,
         f: &mut Frame,
-        config: &Config,
-        state: &State,
+        state: &Snapshot,
         stats: &Stats,
         history: &[Done],
         a: Area,
     ) {
+        let config = &state.config;
         let w = a.w - 4;
         let bottom = a.y + a.h;
         let used = state.total.saturating_sub(state.free);
@@ -363,21 +381,27 @@ impl View {
             );
             queue.push((l.done(), PANEL));
         }
+        let mut marks = Vec::new();
         for (n, (class, e)) in state.waiting.iter().enumerate() {
-            let bg = if n % 2 == 1 { STRIPE } else { PANEL };
+            let target = Target::waiter(e);
+            let bg = if self.selected.as_ref() == Some(&target) {
+                SELECT
+            } else if n % 2 == 1 {
+                STRIPE
+            } else {
+                PANEL
+            };
+            let first = queue.len();
             for row in queue_rows(n, *class, e, w) {
                 queue.push((row, bg));
             }
+            marks.push((first, queue.len() - first, target));
         }
         if bottom.saturating_sub(y) >= 2 {
             let h = (queue.len() + 2).min(bottom - y);
-            f.panel(
-                Area::new(a.x, y, a.w, h),
-                "line",
-                &line_status(state, config),
-                VIOLET,
-                &queue,
-            );
+            let area = Area::new(a.x, y, a.w, h);
+            f.panel(area, "line", &line_status(state), VIOLET, &queue);
+            self.mark(f, area, &marks);
             y += h + 1;
         }
 
@@ -454,14 +478,8 @@ impl View {
 
     /// The machine across the top, for narrower terminals: memory and CPU with their history, the limits and the
     /// last 24 hours each on one row. Says how many rows it took.
-    fn machine_across(
-        &mut self,
-        f: &mut Frame,
-        config: &Config,
-        state: &State,
-        stats: &Stats,
-        a: Area,
-    ) -> usize {
+    fn machine_across(&mut self, f: &mut Frame, state: &Snapshot, stats: &Stats, a: Area) -> usize {
+        let config = &state.config;
         let w = a.w - 4;
         let used = state.total.saturating_sub(state.free);
         let frac = used as f64 / state.total.max(1) as f64;
@@ -558,7 +576,8 @@ pub(super) fn summary(
 }
 
 /// The line panel's status: how many wait.
-pub(super) fn line_status(state: &State, config: &Config) -> Spans {
+pub(super) fn line_status(state: &Snapshot) -> Spans {
+    let config = &state.config;
     if state.waiting.is_empty() {
         return vec![(ink(MUTED), "nobody waiting".to_string())];
     }

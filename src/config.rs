@@ -68,12 +68,10 @@ const KEYS: [&str; 18] = [
 ];
 
 impl Config {
-    pub fn load() -> Config {
-        let dir = std::env::var_os("FGATE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(crate::sys::settings_dir);
+    /// The settings as they are before the file and the environment say otherwise.
+    pub fn defaults(dir: PathBuf) -> Config {
         let total_gb = (crate::sys::memory().0 as f64 / (1u64 << 30) as f64).round() as u32;
-        let mut c = Config {
+        Config {
             dir,
             build_slots: 1,
             gpu_slots: 1,
@@ -94,7 +92,14 @@ impl Config {
             capture: 1,
             solo_minutes: 10,
             watch_lines: 3,
-        };
+        }
+    }
+
+    pub fn load() -> Config {
+        let dir = std::env::var_os("FGATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::sys::settings_dir);
+        let mut c = Config::defaults(dir);
         let file = c.file();
         match std::fs::read_to_string(&file) {
             Ok(text) => {

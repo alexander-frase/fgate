@@ -107,7 +107,7 @@ fn main() -> ExitCode {
             gate::print_status(&Config::load());
             ExitCode::SUCCESS
         }
-        Some("watch") => watch::run(),
+        Some("watch") => watch::run(&args[1..]),
         Some("peek") => output::peek(&args[1..]),
         Some("hook") => hook::run(&args[1..]),
         Some("--gpu") => run(gate::Class::Gpu, &args[1..]),

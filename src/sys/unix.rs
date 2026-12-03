@@ -12,6 +12,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::Usage;
+use crate::watch::input::{Event, Parser};
 
 /// The running command's process group, for the signal handler (0: none).
 static GROUP: AtomicI32 = AtomicI32::new(0);
@@ -596,6 +597,112 @@ pub fn catch_quit() {
                 on_quit as extern "C" fn(libc::c_int) as libc::sighandler_t,
             )
         };
+    }
+}
+
+/// The terminal's keyboard and mouse for `fgate watch`: keys come one by one, not line by line and not shown, and
+/// the mouse's clicks and wheel come as escape sequences. Dropping it gives the terminal back as it was.
+pub struct Terminal {
+    saved: libc::termios,
+    pub events: std::sync::mpsc::Receiver<Event>,
+}
+
+/// Asks the terminal to report the mouse's buttons and wheel (not its moving), in the SGR form.
+const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1000l";
+
+fn to_terminal(bytes: &[u8]) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(bytes).and_then(|()| out.flush());
+}
+
+impl Terminal {
+    /// None when fgate's input is not a terminal it has the foreground of (a pipe, a file, a background job):
+    /// `fgate watch` then only shows.
+    pub fn open() -> Option<Terminal> {
+        if !in_foreground() {
+            return None;
+        }
+        // SAFETY: plain data filled in by the call, for our own terminal.
+        let saved = unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {
+                return None;
+            }
+            let mut raw = saved;
+            // Keys as they are typed, not shown; Ctrl+S, Ctrl+V and Enter are keys like the others. Ctrl+C stays a
+            // signal (ISIG), but Ctrl+Z and Ctrl+\ would leave the terminal as watch set it.
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
+            raw.c_iflag &= !(libc::IXON | libc::ICRNL);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+            raw.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
+            raw.c_cc[libc::VQUIT] = libc::_POSIX_VDISABLE;
+            #[cfg(target_os = "macos")]
+            {
+                raw.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
+            }
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw) != 0 {
+                return None;
+            }
+            saved
+        };
+        to_terminal(MOUSE_ON);
+        let (send, events) = std::sync::mpsc::channel();
+        std::thread::spawn(move || read_terminal(send));
+        Some(Terminal { saved, events })
+    }
+
+    /// Takes the mouse, or gives it back to the terminal (to select text with).
+    pub fn mouse(&self, on: bool) {
+        to_terminal(if on { MOUSE_ON } else { MOUSE_OFF });
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        to_terminal(MOUSE_OFF);
+        // SAFETY: our own terminal, set back to what it was; what was typed or reported meanwhile is dropped.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.saved) };
+    }
+}
+
+/// Reads what the terminal sends and passes on what it means, until nobody listens any more.
+fn read_terminal(send: std::sync::mpsc::Sender<Event>) {
+    let mut parser = Parser::default();
+    let mut buf = [0u8; 256];
+    loop {
+        // An escape character may be the Esc key or a sequence's start: the rest of a sequence follows at once.
+        if parser.waits() {
+            let mut poll = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            if unsafe { libc::poll(&mut poll, 1, 25) } == 0 {
+                for event in parser.give_up() {
+                    if send.send(event).is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
+        }
+        // SAFETY: a buffer of the length given.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            return;
+        }
+        for event in parser.feed(&buf[..n as usize]) {
+            if send.send(event).is_err() {
+                return;
+            }
+        }
     }
 }
 

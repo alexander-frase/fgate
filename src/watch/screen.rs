@@ -4,12 +4,16 @@
 
 use std::collections::VecDeque;
 
+use super::Target;
+
 pub(super) type Rgb = (u8, u8, u8);
 
 /// The screen's background, the panels' and every other row's in a list.
 pub(super) const BASE: Rgb = (15, 19, 25);
 pub(super) const PANEL: Rgb = (19, 25, 33);
 pub(super) const STRIPE: Rgb = (24, 31, 41);
+/// The selected job's or run's rows.
+pub(super) const SELECT: Rgb = (58, 45, 40);
 pub(super) const TEXT: Rgb = (218, 226, 235);
 pub(super) const MUTED: Rgb = (139, 156, 175);
 /// The empty part of a meter or graph.
@@ -292,6 +296,8 @@ pub(super) struct Frame {
     pub(super) w: usize,
     pub(super) h: usize,
     pub(super) cells: Vec<(char, Ink, Rgb)>,
+    /// What a click in an area means; a later area lies over the earlier ones.
+    pub(super) hits: Vec<(Area, Target)>,
 }
 
 impl Frame {
@@ -300,7 +306,13 @@ impl Frame {
             w,
             h,
             cells: vec![(' ', ink(TEXT), BASE); w * h],
+            hits: Vec::new(),
         }
+    }
+
+    /// A click in `a` means `target`.
+    pub(super) fn hit(&mut self, a: Area, target: Target) {
+        self.hits.push((a, target));
     }
 
     /// Writes one character, keeping the cell's background unless the ink brings its own. A wide character that
@@ -394,29 +406,46 @@ impl Frame {
     /// The frame as terminal output: each row placed by the cursor, colours set only where they change. The last
     /// column is filled by erasing to the end of the row in the background colour, so no terminal wraps or
     /// scrolls.
+    #[cfg(test)]
     pub(super) fn render(&self) -> String {
-        let mut out = String::new();
-        for y in 0..self.h {
-            out += &format!("\x1b[{};1H", y + 1);
-            let mut last: Option<(Rgb, bool, Rgb)> = None;
-            for x in 0..self.w.saturating_sub(1) {
-                let (c, ink, bg) = self.cells[y * self.w + x];
-                if c == WIDE_HALF {
-                    continue;
-                }
-                if last != Some((ink.fg, ink.bold, bg)) {
-                    let (r, g, b) = ink.fg;
-                    let (br, bgr, bb) = bg;
-                    let weight = if ink.bold { ";1" } else { "" };
-                    out += &format!("\x1b[0;38;2;{r};{g};{b};48;2;{br};{bgr};{bb}{weight}m");
-                    last = Some((ink.fg, ink.bold, bg));
-                }
-                out.push(c);
+        (0..self.h).map(|y| self.render_row(y)).collect::<String>() + RESET
+    }
+
+    /// One row as terminal output.
+    fn render_row(&self, y: usize) -> String {
+        let mut out = format!("\x1b[{};1H", y + 1);
+        let mut last: Option<(Rgb, bool, Rgb)> = None;
+        for x in 0..self.w.saturating_sub(1) {
+            let (c, ink, bg) = self.cells[y * self.w + x];
+            if c == WIDE_HALF {
+                continue;
             }
-            let (br, bgr, bb) = self.cells[y * self.w + self.w - 1].2;
-            out += &format!("\x1b[0;48;2;{br};{bgr};{bb}m\x1b[K");
+            if last != Some((ink.fg, ink.bold, bg)) {
+                let (r, g, b) = ink.fg;
+                let (br, bgr, bb) = bg;
+                let weight = if ink.bold { ";1" } else { "" };
+                out += &format!("\x1b[0;38;2;{r};{g};{b};48;2;{br};{bgr};{bb}{weight}m");
+                last = Some((ink.fg, ink.bold, bg));
+            }
+            out.push(c);
         }
-        out + "\x1b[0m"
+        let (br, bgr, bb) = self.cells[y * self.w + self.w - 1].2;
+        out + &format!("\x1b[0;48;2;{br};{bgr};{bb}m\x1b[K")
+    }
+
+    /// The frame as plain text, each row without the spaces at its end (`fgate watch --frame`).
+    pub(super) fn text(&self) -> String {
+        let mut text = String::new();
+        for y in 0..self.h {
+            let row: String = self.cells[y * self.w..(y + 1) * self.w]
+                .iter()
+                .filter(|c| c.0 != WIDE_HALF)
+                .map(|c| c.0)
+                .collect();
+            text += row.trim_end();
+            text.push('\n');
+        }
+        text
     }
 
     /// The text of one row, as it shows (for tests).
@@ -434,6 +463,45 @@ impl Frame {
 pub(super) fn blend(a: Rgb, b: Rgb, share: f64) -> Rgb {
     let mix = |x: u8, y: u8| (x as f64 * share + y as f64 * (1.0 - share)).round() as u8;
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// Back to the terminal's own colours.
+const RESET: &str = "\x1b[0m";
+
+/// What the terminal shows now, so that a new frame writes only the rows that changed.
+#[derive(Default)]
+pub(super) struct Screen {
+    rows: Vec<String>,
+    w: usize,
+}
+
+impl Screen {
+    /// What to write so the terminal shows `f`: every row that differs from what it shows, all of them after the
+    /// terminal changed its size.
+    pub(super) fn update(&mut self, f: &Frame) -> String {
+        if self.w != f.w || self.rows.len() != f.h {
+            self.forget();
+            self.w = f.w;
+        }
+        self.rows.resize(f.h, String::new());
+        let mut out = String::new();
+        for y in 0..f.h {
+            let row = f.render_row(y);
+            if row != self.rows[y] {
+                out += &row;
+                self.rows[y] = row;
+            }
+        }
+        if !out.is_empty() {
+            out += RESET;
+        }
+        out
+    }
+
+    /// The next frame is written whole (something else may have written on the terminal).
+    pub(super) fn forget(&mut self) {
+        self.rows.clear();
+    }
 }
 
 /// A row as it shows: its text without inks (for tests).

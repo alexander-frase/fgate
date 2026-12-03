@@ -27,7 +27,7 @@ const POLL: Duration = Duration::from_millis(500);
 /// How often a waiter says where it stands when nothing changed.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
     Build,
     Gpu,
