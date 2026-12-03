@@ -36,7 +36,9 @@ pub enum Event {
         y: usize,
         up: bool,
     },
-    /// The terminal changed its size: draw again.
+    /// The terminal changed its size: draw again. Only the Windows console says so; elsewhere the next frame,
+    /// a quarter of a second later at most, finds the new size.
+    #[cfg_attr(unix, allow(dead_code))]
     Resize,
 }
 
