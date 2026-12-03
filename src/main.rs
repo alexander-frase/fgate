@@ -21,6 +21,7 @@ mod config;
 mod gate;
 mod hook;
 mod output;
+mod progress;
 mod shim;
 mod switch;
 mod sys;

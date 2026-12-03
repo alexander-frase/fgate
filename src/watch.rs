@@ -13,9 +13,11 @@
 //! one row under the machine.
 //!
 //! When its input is a terminal, the view takes keys and the mouse (`input`): the arrows or a click select a job, a
-//! waiter or a finished run. What the gate holds is read four times a second (`Snapshot`), as before; a key draws
-//! the view again at once from what was read last.
+//! waiter or a finished run, and Enter or a second click opens it (`detail`): its facts, and its output to scroll
+//! and search through. What the gate holds is read four times a second (`Snapshot`), as before; a key draws the
+//! view again at once from what was read last.
 
+mod detail;
 pub(crate) mod input;
 mod overview;
 mod screen;
@@ -33,6 +35,7 @@ use crate::config::Config;
 use crate::gate::{self, CLASSES, Class, Done, Entry};
 use crate::output;
 use crate::sys::{self as job, QUIT};
+use detail::{Asks, Detail};
 use input::{Event, Key};
 use screen::*;
 
@@ -124,16 +127,14 @@ fn live() -> ExitCode {
     };
     let mut screen = Screen::default();
     let mut snap = Snapshot::read(Config::load());
-    view.sample();
-    view.load_history(&snap.config);
+    view.look(&snap);
     let mut read = Instant::now();
     let mut whole = Instant::now();
     let mut tick = 0usize;
     while !QUIT.load(Ordering::SeqCst) && !view.quit {
         if read.elapsed() >= FRAME {
             snap = Snapshot::read(Config::load());
-            view.sample();
-            view.load_history(&snap.config);
+            view.look(&snap);
             read = Instant::now();
             tick += 1;
             if whole.elapsed() >= WHOLE_EVERY {
@@ -186,7 +187,7 @@ fn frame(keys: &[String]) -> ExitCode {
         mouse: true,
         ..View::default()
     };
-    view.load_history(&snap.config);
+    view.look(&snap);
     let (cols, rows) = job::console_size();
     let (cols, rows) = (cols.max(40), rows.max(10));
     for key in keys {
@@ -274,6 +275,14 @@ impl Snapshot {
         }
     }
 
+    /// The memory ceiling of a job of `class`, in bytes: the whole machine's memory where there is none.
+    fn ceiling(&self, class: Class) -> u64 {
+        match self.config.mem_gb_for(class) {
+            0 => self.total,
+            gb => gb as u64 * (1 << 30),
+        }
+    }
+
     /// How many jobs run.
     fn running(&self) -> usize {
         self.slots
@@ -295,6 +304,19 @@ impl Snapshot {
     }
 }
 
+/// What the view has seen of one running job.
+#[derive(Default)]
+struct Samples {
+    /// Its CPU time when it was read last, and when that was.
+    cpu_time: u64,
+    at: Option<Instant>,
+    /// Its share of the whole machine's CPU since the reading before.
+    share: Option<f64>,
+    /// Its memory, as a share of its ceiling, and its CPU share, one a second.
+    memory: VecDeque<f64>,
+    cpu: VecDeque<f64>,
+}
+
 /// What the view remembers between frames: the CPU and memory history, each job's last CPU reading, the history,
 /// and what the person at the terminal has selected and opened.
 #[derive(Default)]
@@ -303,8 +325,8 @@ struct View {
     memory: VecDeque<f64>,
     last_cpu: Option<(u64, u64)>,
     last_sample: Option<Instant>,
-    /// Per running job (slot file text's start): its CPU time and when it was read, and its share since.
-    jobs: HashMap<(String, u64), (u64, Instant, f64)>,
+    /// What the view has seen of each running job, by its checkout and since when it holds its slot.
+    jobs: HashMap<(String, u64), Samples>,
     /// Why there are no memory and CPU ceilings on this system, if there aren't (asked once).
     no_ceilings: Option<Option<String>>,
     /// The whole history, newest first, read again only when the file changes, and each run's `run_id`.
@@ -322,6 +344,8 @@ struct View {
     /// The first of the recent runs shown, and where their panel was drawn last.
     recent_from: usize,
     recent_area: Option<Area>,
+    /// The job, waiter or run opened from the overview.
+    open: Option<Detail>,
     /// The keys are on show.
     help: bool,
     /// What a click meant in the frame drawn last.
@@ -355,27 +379,78 @@ impl View {
         }
     }
 
-    /// A running job's share of the whole machine's CPU, from how its CPU time grew.
-    fn job_cpu(&mut self, key: (String, u64), cpu: u64) -> Option<f64> {
+    /// Takes each running job's memory and CPU once a second, and forgets the jobs that have ended.
+    fn sample_jobs(&mut self, snap: &Snapshot) {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-        let now = Instant::now();
-        match self.jobs.get(&key).copied() {
-            Some((c0, t0, share)) => {
-                let secs = now.duration_since(t0).as_secs_f64();
-                if secs < 1.5 {
-                    // Not known yet (NaN) until a second reading.
-                    return Some(share).filter(|s| !s.is_nan());
+        let mut running = Vec::new();
+        for (class, holders) in &snap.slots {
+            for e in holders.iter().flatten() {
+                let key = (e.place.clone(), e.since);
+                running.push(key.clone());
+                let Some(usage) = e.usage else {
+                    continue;
+                };
+                let seen = self.jobs.entry(key).or_default();
+                let secs = seen.at.map(|at| at.elapsed().as_secs_f64());
+                match secs {
+                    // The job says what it uses once a second: read sooner, its CPU time may not have moved.
+                    Some(secs) if secs < 1.5 => continue,
+                    Some(secs) => {
+                        let used = usage.cpu.saturating_sub(seen.cpu_time) as f64 / 1e7;
+                        let share = (used / secs / threads).clamp(0.0, 1.0);
+                        seen.share = Some(share);
+                        push(&mut seen.cpu, share);
+                    }
+                    None => {}
                 }
-                let share = (cpu.saturating_sub(c0) as f64 / 1e7 / secs / threads).clamp(0.0, 1.0);
-                self.jobs.insert(key, (cpu, now, share));
-                Some(share)
-            }
-            None => {
-                self.jobs.insert(key, (cpu, now, f64::NAN));
-                None
+                let memory = if usage.memory > 0 {
+                    usage.memory
+                } else {
+                    usage.peak
+                };
+                push(
+                    &mut seen.memory,
+                    memory as f64 / snap.ceiling(*class).max(1) as f64,
+                );
+                seen.cpu_time = usage.cpu;
+                seen.at = Some(Instant::now());
             }
         }
-        .filter(|s| !s.is_nan())
+        self.jobs.retain(|key, _| running.contains(key));
+    }
+
+    /// A running job's share of the whole machine's CPU, once it is known.
+    fn job_share(&self, e: &Entry) -> Option<f64> {
+        self.jobs.get(&(e.place.clone(), e.since))?.share
+    }
+
+    /// A running job's memory and CPU over the time the view has seen it, as two small graphs on one row.
+    fn job_graphs(&self, e: &Entry, width: usize) -> Option<Spans> {
+        let seen = self.jobs.get(&(e.place.clone(), e.since))?;
+        if seen.memory.len() < 2 {
+            return None;
+        }
+        let each = (width.saturating_sub(40) / 2).clamp(8, 60);
+        let mut l = Line::new(width);
+        l.push(ink(MUTED), "  mem ");
+        l.push(ink(GREEN), &sparkline(&seen.memory, each));
+        l.push(ink(MUTED), "  cpu ");
+        l.push(ink(CYAN), &sparkline(&seen.cpu, each));
+        l.push(
+            ink(MUTED),
+            &format!("  the last {}", span(seen.memory.len().min(each))),
+        );
+        Some(l.done())
+    }
+
+    /// Looks at the machine, the jobs, the history and what is opened again: once for each reading of the gate.
+    fn look(&mut self, snap: &Snapshot) {
+        self.sample();
+        self.sample_jobs(snap);
+        self.load_history(&snap.config);
+        if let Some(open) = &mut self.open {
+            open.refresh(snap);
+        }
     }
 
     /// Reads the history again if it changed since the last frame.
@@ -404,7 +479,18 @@ impl View {
         }
         // Taken out for the frame, so the panels can borrow the view.
         let history = std::mem::take(&mut self.history);
-        let mut f = self.overview(snap, tick, cols, rows, &history);
+        let mut f = match self.open.take() {
+            Some(mut open) => {
+                let mut f = Frame::new(cols, rows);
+                self.header(&mut f, snap, tick, &history);
+                let body = Area::new(2, 3, cols - 4, rows.saturating_sub(6));
+                open.draw(self, &mut f, body, snap, &history, &self.run_ids);
+                self.footer(&mut f, &snap.config, &open.keys(), open.typed());
+                self.open = Some(open);
+                f
+            }
+            None => self.overview(snap, tick, cols, rows, &history),
+        };
         self.history = history;
         if self.help {
             self.keys_box(&mut f);
@@ -427,12 +513,22 @@ impl View {
                 let target = self.hits.iter().rev().find(|(a, _)| inside(a));
                 match target.map(|(_, t)| t.clone()) {
                     Some(Target::Key(key)) => self.key(key, snap),
+                    // A click selects; a click on what is selected opens it.
+                    Some(target) if self.selected.as_ref() == Some(&target) => self.enter(snap),
                     Some(target) => self.selected = Some(target),
                     None => {}
                 }
             }
             Event::Wheel { x, y, up } => {
                 if self.help {
+                    return;
+                }
+                if let Some(open) = &mut self.open {
+                    open.scroll(if up {
+                        -(WHEEL as isize)
+                    } else {
+                        WHEEL as isize
+                    });
                     return;
                 }
                 let over_recent = self
@@ -460,6 +556,29 @@ impl View {
             self.quit = key == Key::Char('q');
             return;
         }
+        if let Some(open) = &mut self.open {
+            // While a search is typed, every character is part of it.
+            let typing = open.typing();
+            match key {
+                Key::Char('?') if !typing => self.help = true,
+                Key::Char('m') if !typing => self.toggle_mouse(),
+                _ => match open.key(key) {
+                    Asks::Nothing => {}
+                    Asks::Say(text) => self.say(&text),
+                    Asks::Close => self.close(),
+                    Asks::Step(by) => {
+                        // Its neighbour in the overview's order; at either end it stays as it is.
+                        let here = open.target();
+                        self.selected = Some(here.clone());
+                        self.step(snap, by);
+                        if self.selected != Some(here) {
+                            self.enter(snap);
+                        }
+                    }
+                },
+            }
+            return;
+        }
         match key {
             Key::Up | Key::Char('k') => self.step(snap, -1),
             Key::Down | Key::Char('j') => self.step(snap, 1),
@@ -467,19 +586,41 @@ impl View {
             Key::PageDown => self.step(snap, PAGE),
             Key::Home => self.step(snap, isize::MIN),
             Key::End => self.step(snap, isize::MAX),
+            Key::Enter => self.enter(snap),
             Key::Esc => self.selected = None,
             Key::Char('?') => self.help = true,
-            Key::Char('m') => {
-                self.mouse = !self.mouse;
-                self.say(if self.mouse {
-                    "the mouse selects jobs and runs again"
-                } else {
-                    "the mouse is the terminal's again, to select text with: m takes it back"
-                });
-            }
+            Key::Char('m') => self.toggle_mouse(),
             Key::Char('q') => self.quit = true,
             _ => {}
         }
+    }
+
+    /// Opens what is selected.
+    fn enter(&mut self, snap: &Snapshot) {
+        let opened = self
+            .selected
+            .as_ref()
+            .and_then(|target| Detail::open(target, snap, &self.history, &self.run_ids));
+        if opened.is_some() {
+            self.open = opened;
+        }
+    }
+
+    /// Back to the overview, with what was open selected there.
+    fn close(&mut self) {
+        if let Some(open) = self.open.take() {
+            self.selected = Some(open.target());
+            self.reveal = true;
+        }
+    }
+
+    fn toggle_mouse(&mut self) {
+        self.mouse = !self.mouse;
+        self.say(if self.mouse {
+            "the mouse selects jobs and runs again"
+        } else {
+            "the mouse is the terminal's again, to select text with: m takes it back"
+        });
     }
 
     /// Moves the selection `by` places through the running jobs, the waiters and the finished runs; from nothing
@@ -518,7 +659,13 @@ impl View {
 
     /// The last rows: the keys of what is on show, each a place to click, with the version; then the newest
     /// message, or where the settings are.
-    fn footer(&mut self, f: &mut Frame, config: &Config, keys: &[(&str, Key, &str)]) {
+    fn footer(
+        &mut self,
+        f: &mut Frame,
+        config: &Config,
+        keys: &[(&str, Key, &str)],
+        typed: Option<String>,
+    ) {
         let margin = 2;
         let inner = f.w - 2 * margin;
         let y = f.h - 2;
@@ -560,9 +707,10 @@ impl View {
         {
             self.flash = None;
         }
-        let last = match &self.flash {
-            Some((text, _)) => (ink(AMBER), text.clone()),
-            None => (ink(MUTED), format!("settings  {}", config.file().display())),
+        let last = match (&typed, &self.flash) {
+            (Some(typed), _) => (bold(TEXT), typed.clone()),
+            (None, Some((text, _))) => (ink(AMBER), text.clone()),
+            (None, None) => (ink(MUTED), format!("settings  {}", config.file().display())),
         };
         if width_of(&last.1) <= inner {
             f.spans(margin, f.h - 1, inner, &[last]);
@@ -571,7 +719,7 @@ impl View {
 
     /// The keys, in a box over the middle of the frame.
     fn keys_box(&self, f: &mut Frame) {
-        let keys = [
+        let keys: &[(&str, &str)] = &[
             (
                 "↑ ↓  j k",
                 "select a running job, a waiter or a finished run",
@@ -580,7 +728,25 @@ impl View {
                 "PgUp PgDn",
                 "ten at a time; Home and End, the first and the last",
             ),
+            ("Enter", "open what is selected: its facts and its output"),
             ("Esc", "select nothing"),
+        ];
+        let opened: &[(&str, &str)] = &[
+            ("↑ ↓  PgUp PgDn", "scroll the output; Home, its first line"),
+            (
+                "f  End",
+                "follow the end again, as it does until you scroll",
+            ),
+            ("e  E", "the next and the last error or failed test"),
+            (
+                "/  n  N",
+                "search for a text, then its next and its last place",
+            ),
+            ("w", "long lines in full, or cut at the edge"),
+            ("← →", "the job or run before and after this one"),
+            ("Esc  Backspace  q", "back to the overview"),
+        ];
+        let always: &[(&str, &str)] = &[
             (
                 "m",
                 "give the mouse back to the terminal, to select text; again takes it back",
@@ -588,21 +754,25 @@ impl View {
             ("?", "these keys"),
             ("q  Ctrl+C", "close"),
         ];
-        let mouse = [
+        let mouse: &[(&str, &str)] = &[
             (
                 "click",
-                "select what is under the mouse, or press a key shown in the last rows",
+                "select what is under the mouse, open what is selected, press a key in the last rows",
             ),
-            ("wheel", "scroll the recent runs, or move the selection"),
+            (
+                "wheel",
+                "scroll the recent runs or the output, or move the selection",
+            ),
         ];
-        let shell = [
+        let shell: &[(&str, &str)] = &[
             ("fgate peek <name>", "follow a job's output in a shell"),
             ("fgate status", "print the slots and the line once"),
         ];
+        let first = if self.open.is_some() { opened } else { keys };
         let w = (f.w.saturating_sub(8)).min(96);
         let inner = w.saturating_sub(4);
         let mut rows = Rows::new();
-        for (i, group) in [&keys[..], &mouse[..], &shell[..]].into_iter().enumerate() {
+        for (i, group) in [first, always, mouse, shell].into_iter().enumerate() {
             if i > 0 {
                 rows.push((Spans::new(), PANEL));
             }
@@ -638,6 +808,7 @@ mod tests {
             place: place.into(),
             command: "cargo test --workspace".into(),
             usage: None,
+            needs: None,
         }
     }
 
@@ -859,5 +1030,277 @@ mod tests {
             })
         );
         assert_eq!(event_named("click:12"), None);
+    }
+
+    /// A folder of its own for a test that puts kept output on disk.
+    fn in_dir(snap: &mut Snapshot, name: &str) {
+        let dir = std::env::temp_dir().join(format!("fgate-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        snap.config.dir = dir;
+    }
+
+    /// A hundred lines of output, with a warning, an error, a failed test and a long line among them.
+    fn output_lines() -> Vec<String> {
+        let mut lines: Vec<String> = (0..100).map(|i| format!("line {i}")).collect();
+        lines[10] = "warning: unused variable: `x`".into();
+        lines[30] = "error[E0308]: mismatched types".into();
+        lines[60] = "test terrain::heights ... FAILED".into();
+        lines[95] = format!("long {}", "y".repeat(300));
+        lines
+    }
+
+    fn shows(view: &mut View, snap: &Snapshot) -> String {
+        view.draw(snap, 0, 150, 40).text()
+    }
+
+    #[test]
+    fn enter_opens_a_job_with_its_whole_output_to_scroll_and_search() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "job");
+        output::keep_whole(&snap.config, Class::Build, 0, 11, &output_lines());
+        press(&mut view, &snap, &[Key::Down, Key::Enter]);
+        assert!(view.open.is_some());
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("geothermal · build slot 0"), "{text}");
+        assert!(text.contains("cargo test --workspace"));
+        assert!(text.contains("output · 100 lines · following the end"));
+        // The end is on show, 28 rows of it.
+        assert!(text.contains(" 100  line 99") && text.contains("  73  line 72"));
+        assert!(!text.contains("line 71"));
+
+        // The next error from the end is the first one, from the top; then the failed test, and around again.
+        press(&mut view, &snap, &[Key::Char('e')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.text().contains("past the end: on from the top"));
+        let y = row_with(&f, "  31 ▸error[E0308]: mismatched types");
+        // The error is red, and so is its place in the map of the whole at the right edge.
+        assert_eq!(f.cells[y * 150 + 12].1.fg, RED);
+        assert_eq!(f.cells[y * 150 + 145].0, '▐');
+        let marked = (0..40)
+            .filter(|y| f.cells[y * 150 + 145].1.fg == RED)
+            .count();
+        assert_eq!(marked, 2, "{}", f.text());
+        press(&mut view, &snap, &[Key::Char('e')]);
+        assert!(shows(&mut view, &snap).contains("  61 ▸test terrain::heights ... FAILED"));
+        press(&mut view, &snap, &[Key::Char('e')]);
+        assert!(shows(&mut view, &snap).contains("  31 ▸error[E0308]"));
+        press(&mut view, &snap, &[Key::Char('E')]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("  61 ▸test") && text.contains("past the top: on from the end"));
+        press(&mut view, &snap, &[Key::Char('E')]);
+        assert!(shows(&mut view, &snap).contains("  31 ▸error[E0308]"));
+        // From the top, scrolled there by hand, it is the next one down.
+        press(&mut view, &snap, &[Key::Home]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("   1  line 0") && text.contains("output · 100 lines · 1–28"));
+        press(&mut view, &snap, &[Key::Char('e')]);
+        assert!(shows(&mut view, &snap).contains("  31 ▸error[E0308]"));
+
+        // A search: what is typed is the search's, also a q; capitals count for nothing.
+        let typed: Vec<Key> = "/LINE 4q".chars().map(Key::Char).collect();
+        press(&mut view, &snap, &typed);
+        assert!(shows(&mut view, &snap).contains("search: LINE 4q▏"));
+        assert!(!view.quit);
+        press(&mut view, &snap, &[Key::Backspace, Key::Enter]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("  41 ▸line 40"), "{text}");
+        assert!(text.contains("searching \"line 4\""));
+        press(&mut view, &snap, &[Key::Char('n')]);
+        assert!(shows(&mut view, &snap).contains("  42 ▸line 41"));
+        press(&mut view, &snap, &[Key::Char('N'), Key::Char('N')]);
+        assert!(shows(&mut view, &snap).contains("   5 ▸line 4"));
+        press(&mut view, &snap, &[Key::Char('N')]);
+        assert!(shows(&mut view, &snap).contains("  50 ▸line 49"));
+        let typed: Vec<Key> = "/zzz".chars().map(Key::Char).collect();
+        press(&mut view, &snap, &typed);
+        press(&mut view, &snap, &[Key::Enter]);
+        assert!(shows(&mut view, &snap).contains("this output has no line with \"zzz\" in it"));
+
+        // The end again, and long lines in full.
+        press(&mut view, &snap, &[Key::End]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("following the end"));
+        assert_eq!(text.lines().filter(|l| l.contains("yyyy")).count(), 1);
+        press(&mut view, &snap, &[Key::Char('w')]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("· wrapped"));
+        assert_eq!(text.lines().filter(|l| l.contains("yyyy")).count(), 3);
+        assert!(text.contains(" 100  line 99"));
+
+        // The wheel scrolls it; f follows the end again.
+        view.handle(
+            Event::Wheel {
+                x: 20,
+                y: 20,
+                up: true,
+            },
+            &snap,
+        );
+        assert!(!shows(&mut view, &snap).contains("following the end"));
+        press(&mut view, &snap, &[Key::Char('f')]);
+        assert!(shows(&mut view, &snap).contains("following the end"));
+
+        // Back, with the job still selected; a click on it opens it again.
+        press(&mut view, &snap, &[Key::Esc]);
+        assert!(view.open.is_none());
+        let job = Target::Job {
+            class: Class::Build,
+            slot: 0,
+            pid: 11,
+        };
+        assert_eq!(view.selected, Some(job));
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, "geothermal");
+        view.handle(Event::Click { x: 10, y }, &snap);
+        assert!(view.open.is_some());
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
+    }
+
+    #[test]
+    fn output_that_comes_is_followed_and_a_job_that_ends_goes_on_as_its_run() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "ends");
+        let mut lines = output_lines();
+        output::keep_whole(&snap.config, Class::Build, 0, 11, &lines[..50]);
+        snap.outputs[0][0] = Some(output::Kept {
+            pid: 11,
+            total: 50,
+            lines: lines[40..50].to_vec(),
+            current: vec!["Building [=====>   ] 12/80".into()],
+        });
+        press(&mut view, &snap, &[Key::Down, Key::Enter]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("output · 50 lines · following the end"));
+        // A line still in progress comes after the last complete one, without a number.
+        assert!(text.contains("   …  Building [=====>   ] 12/80"), "{text}");
+
+        // More comes: read on, and the end stays on show.
+        output::keep_whole(&snap.config, Class::Build, 0, 11, &lines[..80]);
+        snap.outputs[0][0].as_mut().unwrap().current.clear();
+        view.open.as_mut().unwrap().refresh(&snap);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("output · 80 lines · following the end"));
+        assert!(text.contains("  80  line 79") && !text.contains("Building ["));
+
+        // It ends: the run it left is on show, with all its output and how it ended.
+        lines.push("test result: FAILED. 99 passed; 1 failed".into());
+        let since = snap.slots[0].1[0].as_ref().unwrap().since;
+        let run = Done {
+            ended: since + 30,
+            class: "build".into(),
+            place: "geothermal".into(),
+            command: "cargo test --workspace".into(),
+            ran: Duration::from_secs(30),
+            waited: Duration::from_secs(4),
+            peak: 3 << 30,
+            code: 101,
+        };
+        output::keep_run(&snap.config, &run, 11, &lines, true);
+        snap.slots[0].1[0] = None;
+        snap.outputs[0][0] = None;
+        view.open.as_mut().unwrap().refresh(&snap);
+        // Until the history has it, what was known of it stays.
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("geothermal") && text.contains("cargo test --workspace"));
+        assert!(text.contains("output · 101 lines"), "{text}");
+        assert!(text.contains(" 101  test result: FAILED. 99 passed; 1 failed"));
+        let mut history = vec![run];
+        history.append(&mut view.history);
+        view.set_history(history);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("geothermal · build"));
+        assert!(text.contains("✗ exit 101"), "{text}");
+        assert!(
+            text.contains("ran 30s · waited 4s · peak memory 3.0 GB · exit 101"),
+            "{text}"
+        );
+        // Closed, the run is what is selected.
+        press(&mut view, &snap, &[Key::Esc]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[0])));
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
+    }
+
+    #[test]
+    fn a_run_or_a_job_without_its_whole_output_shows_the_last_lines_kept() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "last");
+        // A job of an older fgate, which keeps the last lines only.
+        snap.outputs[0][2] = Some(output::Kept {
+            pid: 12,
+            total: 250,
+            lines: vec!["line 247".into(), "line 248".into(), "line 249".into()],
+            current: Vec::new(),
+        });
+        press(&mut view, &snap, &[Key::Down, Key::Down, Key::Enter]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("smelter · build slot 2"));
+        assert!(
+            text.contains("output · the last 3 of 250 lines · following the end"),
+            "{text}"
+        );
+        assert!(text.contains(" 248  line 247") && text.contains(" 250  line 249"));
+
+        // → goes on to the waiter, which has no output yet, then to the newest run, whose output is not kept.
+        press(&mut view, &snap, &[Key::Right]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("spaceport · build line"), "{text}");
+        assert!(text.contains("#1 in the build line · waiting for 3"));
+        assert!(text.contains("it has not started yet"));
+        press(&mut view, &snap, &[Key::Right]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("cargo build #5000") && text.contains("✓ ended"));
+        assert!(text.contains("its output is not kept"));
+
+        // A run with its last lines kept, by an fgate that kept no more.
+        let lines: Vec<String> = (0..70).map(|i| format!("out {i}")).collect();
+        output::keep_run(&snap.config, &view.history[1], 9, &lines, false);
+        press(&mut view, &snap, &[Key::Right]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("cargo build #4999"));
+        assert!(
+            text.contains("output · the last 40 of 70 lines · 42–70"),
+            "{text}"
+        );
+        assert!(text.contains("  70  out 69") && text.contains("  42  out 41"));
+        // ← back to the newest run; at the first job, ← changes nothing.
+        press(&mut view, &snap, &[Key::Left]);
+        assert!(shows(&mut view, &snap).contains("cargo build #5000"));
+        press(&mut view, &snap, &[Key::Left, Key::Left, Key::Left]);
+        assert!(shows(&mut view, &snap).contains("geothermal · build slot 0"));
+        press(&mut view, &snap, &[Key::Home, Key::Left]);
+        assert!(shows(&mut view, &snap).contains("geothermal · build slot 0"));
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
+    }
+
+    #[test]
+    fn a_waiter_on_show_becomes_its_job_when_its_turn_comes() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "turn");
+        snap.waiting[0].1.needs = Some("C:\\code\\spaceport\\target\\debug".into());
+        press(
+            &mut view,
+            &snap,
+            &[Key::Down, Key::Down, Key::Down, Key::Enter],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("spaceport · build line") && text.contains("waiting 3"));
+        assert!(text.contains("one build at a time"), "{text}");
+
+        let (_, waiter) = snap.waiting.remove(0);
+        snap.slots[0].1[1] = Some(waiter);
+        view.open.as_mut().unwrap().refresh(&snap);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("spaceport · build slot 1") && text.contains("running"),
+            "{text}"
+        );
+        // And when that is over without a run kept, it says so and stays.
+        snap.slots[0].1[1] = None;
+        view.open.as_mut().unwrap().refresh(&snap);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("spaceport · build slot 1") && text.contains("ended"),
+            "{text}"
+        );
     }
 }

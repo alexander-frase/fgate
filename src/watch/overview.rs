@@ -34,17 +34,9 @@ const JOB_ROWS: usize = 3;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 impl View {
-    /// The overview's frame, from what the gate holds now and the history (newest first).
-    pub(super) fn overview(
-        &mut self,
-        snap: &Snapshot,
-        tick: usize,
-        cols: usize,
-        rows: usize,
-        history: &[Done],
-    ) -> Frame {
+    /// The first rows: the gate at a glance on the left, the limits in force and the clock on the right.
+    pub(super) fn header(&self, f: &mut Frame, snap: &Snapshot, tick: usize, history: &[Done]) {
         let config = &snap.config;
-        let mut f = Frame::new(cols, rows);
         let running = snap.running();
         let now = gate::now();
         let failed = history
@@ -52,11 +44,8 @@ impl View {
             .take_while(|d| now.saturating_sub(d.ended) <= FAILED_WITHIN)
             .filter(|d| d.code != 0)
             .count();
-        let stats = Stats::of(history, now.saturating_sub(STATS_WITHIN));
-
-        // Header: the gate at a glance on the left, the limits in force and the clock on the right.
         let margin = 2;
-        let inner = cols - 2 * margin;
+        let inner = f.w - 2 * margin;
         let pulse = if running > 0 && tick % 4 < 2 {
             ACCENT
         } else {
@@ -84,15 +73,36 @@ impl View {
             (ink(TEXT), &format!("{h:02}:{m:02}:{s:02}")),
         ]);
         f.spans(margin, 1, inner, &l.done());
+    }
+
+    /// The overview's frame, from what the gate holds now and the history (newest first).
+    pub(super) fn overview(
+        &mut self,
+        snap: &Snapshot,
+        tick: usize,
+        cols: usize,
+        rows: usize,
+        history: &[Done],
+    ) -> Frame {
+        let config = &snap.config;
+        let mut f = Frame::new(cols, rows);
+        let now = gate::now();
+        let stats = Stats::of(history, now.saturating_sub(STATS_WITHIN));
+        let margin = 2;
+        let inner = cols - 2 * margin;
+
+        self.header(&mut f, snap, tick, history);
 
         self.footer(
             &mut f,
             config,
             &[
                 ("↑↓", Key::Down, "select"),
+                ("Enter", Key::Enter, "open"),
                 ("?", Key::Char('?'), "keys"),
                 ("q", Key::Char('q'), "close"),
             ],
+            None,
         );
 
         // The body, between them.
@@ -157,15 +167,8 @@ impl View {
                     continue;
                 };
                 let newest = kept[i].as_ref().map_or(Vec::new(), |k| k.newest(lines));
-                let mem_gb = config.mem_gb_for(*class);
-                let ceiling = if mem_gb > 0 {
-                    mem_gb as u64 * (1 << 30)
-                } else {
-                    snap.total
-                };
-                let share = e
-                    .usage
-                    .and_then(|u| self.job_cpu((e.place.clone(), e.since), u.cpu));
+                let ceiling = snap.ceiling(*class);
+                let share = self.job_share(e);
                 let target = Target::job(*class, i, e);
                 let bg = if self.selected.as_ref() == Some(&target) {
                     SELECT
@@ -652,41 +655,7 @@ pub(super) fn holder_rows(
     );
     rows.push(l.done());
 
-    match e.usage {
-        None => {
-            let mut l = Line::new(width);
-            l.push(
-                ink(MUTED),
-                "  (memory and CPU show once this fgate is the new version)",
-            );
-            rows.push(l.done());
-        }
-        Some(usage) => {
-            let now = if usage.memory > 0 {
-                usage.memory
-            } else {
-                usage.peak
-            };
-            let frac = now as f64 / ceiling.max(1) as f64;
-            let mut l = Line::new(width);
-            l.push(ink(MUTED), "  mem ");
-            l.meter(frac, (width / 4).clamp(8, 27), JOB_LEVELS);
-            l.push(
-                ink(TEXT),
-                &format!("  {} of {}", gate::size(now), gate::size(ceiling)),
-            );
-            l.push(ink(MUTED), &format!("  peak {}", gate::size(usage.peak)));
-            if let Some(share) = share {
-                l.push(ink(MUTED), "  cpu ");
-                l.push(
-                    ink(level(share, CPU_LEVELS)),
-                    &format!("{:.0}%", share * 100.0),
-                );
-            }
-            l.push(ink(MUTED), &format!("  {} procs", usage.processes));
-            rows.push(l.done());
-        }
-    }
+    rows.push(usage_row(e, ceiling, share, width));
 
     for (i, line) in newest.iter().enumerate() {
         let mut l = Line::new(width);
@@ -695,6 +664,41 @@ pub(super) fn holder_rows(
         rows.push(l.done());
     }
     rows
+}
+
+/// What a running job uses, on one row: its memory against its ceiling, the peak, its share of the CPU, and how
+/// many processes it has.
+pub(super) fn usage_row(e: &Entry, ceiling: u64, share: Option<f64>, width: usize) -> Spans {
+    let mut l = Line::new(width);
+    let Some(usage) = e.usage else {
+        l.push(
+            ink(MUTED),
+            "  (memory and CPU show once this fgate is the new version)",
+        );
+        return l.done();
+    };
+    let now = if usage.memory > 0 {
+        usage.memory
+    } else {
+        usage.peak
+    };
+    let frac = now as f64 / ceiling.max(1) as f64;
+    l.push(ink(MUTED), "  mem ");
+    l.meter(frac, (width / 4).clamp(8, 27), JOB_LEVELS);
+    l.push(
+        ink(TEXT),
+        &format!("  {} of {}", gate::size(now), gate::size(ceiling)),
+    );
+    l.push(ink(MUTED), &format!("  peak {}", gate::size(usage.peak)));
+    if let Some(share) = share {
+        l.push(ink(MUTED), "  cpu ");
+        l.push(
+            ink(level(share, CPU_LEVELS)),
+            &format!("{:.0}%", share * 100.0),
+        );
+    }
+    l.push(ink(MUTED), &format!("  {} procs", usage.processes));
+    l.done()
 }
 
 /// A place in line on one row (no sidebar): its number, class and checkout, how long it has waited, the command.
@@ -973,6 +977,7 @@ mod tests {
                 cpu: 0,
                 processes: 9,
             }),
+            needs: None,
         };
         for width in [76, 106, 206] {
             let rows: Vec<String> = holder_rows(
@@ -1032,6 +1037,7 @@ mod tests {
             place: place.into(),
             command: LONG.into(),
             usage: None,
+            needs: None,
         }
     }
 

@@ -9,10 +9,14 @@
 //!
 //! A kept file starts with `fgate-output <pid> <lines so far> <complete lines here>`, then those complete lines,
 //! then any line still in progress. A run's file has its history line (`gate::Done`) before that.
+//!
+//! Beside the last lines, the whole output is kept too, for `fgate watch` to scroll through: every complete line
+//! is added to `output/<class>-<slot>.log` as it comes (after a first line `fgate-log <pid>`), up to `LOG_BYTES`.
+//! When the command ends, that file moves to `output/runs/` beside the run's last lines, and goes when they go.
 
 use std::collections::VecDeque;
-use std::fs;
-use std::io::{IsTerminal, Read, Write};
+use std::fs::{self, File};
+use std::io::{BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +44,47 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// How often `fgate peek` looks again.
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
 const HEADER: &str = "fgate-output";
+/// The most of one command's whole output that is kept; what comes after is passed on, but not kept.
+const LOG_BYTES: u64 = 4 << 20;
+const LOG_HEADER: &str = "fgate-log";
+/// How long a whole output may lie in `output/runs/` without its run before it is taken for left over.
+const LOG_ALONE: Duration = Duration::from_secs(60);
+
+/// A command's whole output on its way to a file: every complete line, until the file is full.
+struct LogFile {
+    file: BufWriter<File>,
+    bytes: u64,
+    most: u64,
+}
+
+impl LogFile {
+    /// Starts the file, saying whose output it is.
+    fn create(path: &Path, most: u64) -> Option<LogFile> {
+        let mut file = BufWriter::new(File::create(path).ok()?);
+        writeln!(file, "{LOG_HEADER} {}", std::process::id()).ok()?;
+        file.flush().ok()?;
+        Some(LogFile {
+            file,
+            bytes: 0,
+            most,
+        })
+    }
+
+    fn line(&mut self, line: &str) {
+        if self.bytes > self.most {
+            return;
+        }
+        let _ = writeln!(self.file, "{line}");
+        self.bytes += line.len() as u64 + 1;
+        if self.bytes > self.most {
+            let _ = writeln!(
+                self.file,
+                "… fgate kept no more of this output ({} MB are kept of each run)",
+                self.most >> 20
+            );
+        }
+    }
+}
 
 /// The last lines of a command's output, from both of its streams in the order they came.
 #[derive(Default)]
@@ -50,6 +95,8 @@ pub struct Tail {
     /// Each stream's line in progress, as it came.
     partial: [Vec<u8>; 2],
     changed: bool,
+    /// Where every complete line goes too, when the whole output is kept.
+    log: Option<LogFile>,
 }
 
 impl Tail {
@@ -60,7 +107,11 @@ impl Tail {
         while let Some(at) = rest.iter().position(|&b| b == b'\n') {
             let mut line = std::mem::take(&mut self.partial[stream]);
             line.extend_from_slice(&rest[..at]);
-            self.lines.push_back(clean(&String::from_utf8_lossy(&line)));
+            let line = clean(&String::from_utf8_lossy(&line));
+            if let Some(log) = &mut self.log {
+                log.line(&line);
+            }
+            self.lines.push_back(line);
             self.total += 1;
             while self.lines.len() > KEEP_LINES {
                 self.lines.pop_front();
@@ -91,6 +142,13 @@ impl Tail {
             }
         }
         text
+    }
+
+    /// Writes what the whole output's file holds back so far to the disk.
+    fn flush_log(&mut self) {
+        if let Some(log) = &mut self.log {
+            let _ = log.file.flush();
+        }
     }
 }
 
@@ -192,7 +250,7 @@ impl Kept {
     }
 
     /// The number of the first complete line here, counted from the command's first.
-    fn first(&self) -> u64 {
+    pub fn first(&self) -> u64 {
         self.total.saturating_sub(self.lines.len() as u64)
     }
 }
@@ -203,6 +261,85 @@ fn output_dir(config: &Config) -> PathBuf {
 
 fn slot_file(config: &Config, class: Class, slot: usize) -> PathBuf {
     output_dir(config).join(format!("{}-{slot}.txt", class.name()))
+}
+
+/// A whole output's file beside its last lines' file, for a slot or for a finished run.
+fn log_beside(kept: &Path) -> PathBuf {
+    kept.with_extension("log")
+}
+
+/// A command's whole output, read from its file as that grows: `fgate watch` scrolls through it.
+pub struct Log {
+    path: PathBuf,
+    /// How far the file is read.
+    at: u64,
+    /// Whether the first line, which says whose output it is, has been passed.
+    started: bool,
+    /// The complete lines so far.
+    pub lines: Vec<String>,
+}
+
+impl Log {
+    /// The whole output the holder of a slot keeps, if it keeps one.
+    pub fn of_slot(config: &Config, class: Class, slot: usize, holder: &Entry) -> Option<Log> {
+        Log::open(
+            log_beside(&slot_file(config, class, slot)),
+            Some(holder.pid),
+        )
+    }
+
+    /// The whole output kept of a finished run, if any is.
+    pub fn of_run(run: &Run) -> Option<Log> {
+        Log::open(log_beside(&run.path), None)
+    }
+
+    /// Opens a file that starts as a whole output's does, written by `pid` if one is given.
+    fn open(path: PathBuf, pid: Option<u32>) -> Option<Log> {
+        let mut first = Vec::new();
+        File::open(&path)
+            .ok()?
+            .take(64)
+            .read_to_end(&mut first)
+            .ok()?;
+        let first = String::from_utf8_lossy(&first);
+        let mut header = first.lines().next()?.split(' ');
+        if header.next()? != LOG_HEADER {
+            return None;
+        }
+        let writer: u32 = header.next()?.parse().ok()?;
+        if pid.is_some_and(|pid| pid != writer) {
+            return None;
+        }
+        Some(Log {
+            path,
+            at: 0,
+            started: false,
+            lines: Vec::new(),
+        })
+    }
+
+    /// Reads what the file has gained, up to its last complete line. Says whether lines came.
+    pub fn read(&mut self) -> bool {
+        let Ok(mut file) = File::open(&self.path) else {
+            return false;
+        };
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(self.at)).is_err() || file.read_to_end(&mut bytes).is_err() {
+            return false;
+        }
+        let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+            return false;
+        };
+        let before = self.lines.len();
+        for line in String::from_utf8_lossy(&bytes[..end]).split('\n') {
+            if self.started {
+                self.lines.push(line.to_string());
+            }
+            self.started = true;
+        }
+        self.at += end as u64 + 1;
+        self.lines.len() > before
+    }
 }
 
 fn runs_dir(config: &Config) -> PathBuf {
@@ -281,6 +418,9 @@ impl Capture {
                 .push(pump(from, std::io::stderr, 1, self.tail.clone()));
         }
         let (tail, path, stop) = (self.tail.clone(), self.path.clone(), self.stop.clone());
+        if let Ok(mut t) = self.tail.lock() {
+            t.log = LogFile::create(&log_beside(&path), LOG_BYTES);
+        }
         // Written at once, so `peek` and `watch` know the output is kept, then whenever it changed.
         replace(&path, &Tail::default().text(0));
         self.writer = Some(std::thread::spawn(move || {
@@ -294,6 +434,7 @@ impl Capture {
                 let text = match tail.lock() {
                     Ok(mut t) if t.changed => {
                         t.changed = false;
+                        t.flush_log();
                         t.text(KEEP_LINES)
                     }
                     _ => continue,
@@ -319,16 +460,90 @@ impl Capture {
             let _ = writer.join();
         }
         let text = match self.tail.lock() {
-            Ok(t) => t.text(RUN_LINES),
+            Ok(mut t) => {
+                // Closed, so it can move to the run.
+                t.flush_log();
+                t.log = None;
+                t.text(RUN_LINES)
+            }
             Err(_) => return,
         };
         let ended_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let name = run_name(ended_ms, std::process::id());
-        replace(&self.runs.join(name), &format!("{}\n{text}", done.line()));
+        let run = self.runs.join(run_name(ended_ms, std::process::id()));
+        // The whole output first: whoever finds the run finds it there.
+        let log = log_beside(&self.path);
+        if fs::rename(&log, log_beside(&run)).is_err() {
+            let _ = fs::remove_file(&log);
+        }
+        replace(&run, &format!("{}\n{text}", done.line()));
         let _ = fs::remove_file(&self.path);
         prune(&self.runs);
+    }
+}
+
+/// For tests of what shows kept output: a slot's whole output on disk, as the fgate `pid` keeps it while it runs.
+#[cfg(test)]
+pub fn keep_whole(config: &Config, class: Class, slot: usize, pid: u32, lines: &[String]) {
+    let path = log_beside(&slot_file(config, class, slot));
+    fs::create_dir_all(output_dir(config)).unwrap();
+    fs::write(
+        path,
+        format!(
+            "{LOG_HEADER} {pid}
+{}
+",
+            lines.join(
+                "
+"
+            )
+        ),
+    )
+    .unwrap();
+}
+
+/// For tests of what shows kept output: a finished run of the fgate `pid` on disk, with its last lines and, if
+/// `whole`, all of them.
+#[cfg(test)]
+pub fn keep_run(config: &Config, done: &Done, pid: u32, lines: &[String], whole: bool) {
+    let run = runs_dir(config).join(run_name(done.ended as u128 * 1000, pid));
+    fs::create_dir_all(runs_dir(config)).unwrap();
+    let last = &lines[lines.len().saturating_sub(RUN_LINES)..];
+    let kept = format!(
+        "{HEADER} {pid} {} {}
+{}
+",
+        lines.len(),
+        last.len(),
+        last.join(
+            "
+"
+        )
+    );
+    fs::write(
+        &run,
+        format!(
+            "{}
+{kept}",
+            done.line()
+        ),
+    )
+    .unwrap();
+    if whole {
+        fs::write(
+            log_beside(&run),
+            format!(
+                "{LOG_HEADER} {pid}
+{}
+",
+                lines.join(
+                    "
+"
+                )
+            ),
+        )
+        .unwrap();
     }
 }
 
@@ -381,6 +596,20 @@ fn prune(runs: &Path) {
     names.sort();
     for old in names.iter().rev().skip(RUNS_KEPT) {
         let _ = fs::remove_file(old);
+        let _ = fs::remove_file(log_beside(old));
+    }
+    // A whole output whose run an older fgate pruned, which knows nothing of it. One on its own for a moment
+    // belongs to a run that is just being written.
+    for log in fs::read_dir(runs).into_iter().flatten().flatten() {
+        let log = log.path();
+        let alone =
+            log.extension().is_some_and(|e| e == "log") && !log.with_extension("txt").exists();
+        let old = fs::metadata(&log)
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= LOG_ALONE));
+        if alone && old {
+            let _ = fs::remove_file(&log);
+        }
     }
 }
 
@@ -388,10 +617,12 @@ fn prune(runs: &Path) {
 pub struct Run {
     pub done: Done,
     pub kept: Kept,
+    /// The file of its last lines; its whole output lies beside it.
+    path: PathBuf,
 }
 
 /// The kept runs, newest first.
-fn runs(config: &Config) -> Vec<Run> {
+pub fn runs(config: &Config) -> Vec<Run> {
     runs_in(&runs_dir(config))
 }
 
@@ -414,6 +645,7 @@ fn runs_in(dir: &Path) -> Vec<Run> {
             Some(Run {
                 done: Done::parse(first)?,
                 kept: Kept::parse(rest)?,
+                path: p.clone(),
             })
         })
         .collect()
@@ -774,6 +1006,108 @@ mod tests {
         assert_eq!(all[0].kept.lines, [format!("run {}", RUNS_KEPT + 4)]);
         let even = all.iter().find(|r| r.done.place == "even").unwrap();
         assert_eq!(ending(&even.done), "ended after 3s · exit 101");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_whole_output_is_kept_in_a_file_and_read_as_it_grows() {
+        let dir = std::env::temp_dir().join(format!("fgate-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("build-0.txt");
+        let mut t = Tail {
+            log: LogFile::create(&log_beside(&kept), 64),
+            ..Tail::default()
+        };
+        // Its writer is this process, and no other.
+        let path = log_beside(&kept);
+        assert!(Log::open(path.clone(), Some(std::process::id() + 1)).is_none());
+        let mut log = Log::open(path.clone(), Some(std::process::id())).unwrap();
+        assert!(!log.read());
+
+        t.feed(0, b"\x1b[32m   Compiling\x1b[0m a v1\nhalf a li");
+        t.flush_log();
+        assert!(log.read());
+        assert_eq!(log.lines, ["   Compiling a v1"]);
+        // Nothing new: nothing read, and a line still in progress is not in the file.
+        assert!(!log.read());
+        t.feed(0, b"ne\n");
+        t.feed(1, b"error: no\n");
+        t.flush_log();
+        assert!(log.read());
+        assert_eq!(log.lines, ["   Compiling a v1", "half a line", "error: no"]);
+
+        // Past what is kept of one run, the file says so once and takes no more; the last lines go on.
+        for i in 0..20 {
+            t.feed(0, format!("line {i}\n").as_bytes());
+        }
+        t.flush_log();
+        log.read();
+        assert_eq!(log.lines.len(), 8);
+        assert_eq!(log.lines[6], "line 3");
+        assert!(log.lines[7].starts_with("… fgate kept no more"));
+        assert_eq!(t.total, 23);
+
+        // A file that is no whole output is not taken for one.
+        fs::write(&kept, "fgate-output 1 0 0\n").unwrap();
+        assert!(Log::open(kept, None).is_none());
+        assert!(Log::open(dir.join("none.log"), None).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_takes_its_whole_output_along_and_loses_it_when_pruned() {
+        let dir = std::env::temp_dir().join(format!("fgate-run-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        let capture = Capture {
+            path: dir.join("build-0.txt"),
+            runs: dir.join("runs"),
+            tail: Arc::default(),
+            pumps: Vec::new(),
+            stop: Arc::default(),
+            writer: None,
+        };
+        {
+            let mut t = capture.tail.lock().unwrap();
+            t.log = LogFile::create(&log_beside(&capture.path), LOG_BYTES);
+            for i in 0..RUN_LINES + 60 {
+                t.feed(1, format!("line {i}\n").as_bytes());
+            }
+        }
+        let done = Done {
+            ended: 77,
+            class: "build".into(),
+            place: "hub".into(),
+            command: "cargo test".into(),
+            ran: Duration::from_secs(3),
+            waited: Duration::ZERO,
+            peak: 0,
+            code: 0,
+        };
+        let runs = capture.runs.clone();
+        capture.finish(&done);
+        assert!(!dir.join("build-0.log").exists());
+        let all = runs_in(&runs);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].kept.lines.len(), RUN_LINES);
+        let mut log = Log::of_run(&all[0]).unwrap();
+        assert!(log.read());
+        assert_eq!(log.lines.len(), RUN_LINES + 60);
+        assert_eq!(log.lines[0], "line 0");
+
+        // Pruned with its run; and one whose run is gone is left over, but only once it is old.
+        let (txt, alone) = (all[0].path.clone(), runs.join("000000000000001-9.log"));
+        fs::write(&alone, "fgate-log 9\n").unwrap();
+        for i in 0..RUNS_KEPT {
+            replace(
+                &runs.join(run_name(900_000_000_000_000 + i as u128, 1)),
+                &format!("{}\n{}", done.line(), Tail::default().text(RUN_LINES)),
+            );
+        }
+        prune(&runs);
+        assert!(!txt.exists() && !log_beside(&txt).exists());
+        assert!(alone.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

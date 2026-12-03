@@ -279,6 +279,8 @@ pub struct Entry {
     pub command: String,
     /// What a holder's job uses, once it has said.
     pub usage: Option<crate::sys::Usage>,
+    /// The target lock a waiter needs, if its build needs one (`switch`).
+    pub needs: Option<String>,
 }
 
 impl Entry {
@@ -288,11 +290,10 @@ impl Entry {
         let pid = lines.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let place = lines.next().unwrap_or("?").to_string();
         let command = lines.next().unwrap_or("?").to_string();
-        let usage = lines.next().and_then(|l| {
-            let mut n = l
-                .strip_prefix("usage")?
-                .split_whitespace()
-                .map(str::parse::<u64>);
+        // After them: what a holder's job uses, or the lock a waiter needs.
+        let more = lines.next().unwrap_or("");
+        let usage = more.strip_prefix("usage").and_then(|l| {
+            let mut n = l.split_whitespace().map(str::parse::<u64>);
             Some(crate::sys::Usage {
                 memory: n.next()?.ok()?,
                 peak: n.next()?.ok()?,
@@ -306,6 +307,7 @@ impl Entry {
             place,
             command,
             usage,
+            needs: more.strip_prefix(NEEDS).map(str::to_string),
         }
     }
 
