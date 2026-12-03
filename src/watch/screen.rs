@@ -497,11 +497,11 @@ impl Screen {
         }
         self.rows.resize(f.h, String::new());
         let mut out = String::new();
-        for y in 0..f.h {
+        for (y, shown) in self.rows.iter_mut().enumerate() {
             let row = f.render_row(y);
-            if row != self.rows[y] {
+            if row != *shown {
                 out += &row;
-                self.rows[y] = row;
+                *shown = row;
             }
         }
         if !out.is_empty() {
