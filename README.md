@@ -8,7 +8,7 @@ fgate makes them take turns. Each heavy command waits in a fair line for a free 
 priority, within a memory and CPU ceiling. `fgate watch` shows the whole thing live, and is where you look into a
 job, read its output, end one that hangs, and change the settings. It runs on Windows, Linux and macOS.
 
-![fgate watch: three builds and four GPU runs in their slots with their newest output, the machine's memory and CPU, and the recent runs](docs/fgate-watch.png)
+![fgate watch: two builds and a GPU run in their slots, each with its time against the usual and its newest output; the machine's memory and CPU, the last day's stats and the limits beside them; the recent runs below; the header names the views](docs/fgate-watch.png)
 
 ```text
 fgate cargo test -p my_crate        waits for a build slot, then runs the command unchanged
