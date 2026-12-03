@@ -6,14 +6,14 @@ use std::time::Duration;
 use super::input::Key;
 use super::screen::*;
 use super::stats::{Stats, busy, stats_row, stats_rows};
-use super::{HISTORY, Snapshot, Target, View};
+use super::{HISTORY, Snapshot, TABS, Target, View};
 use crate::config::Config;
 use crate::gate::{self, Class, Done, Entry};
 use crate::progress::{self, Progress};
 use crate::sys as job;
 
 /// Rows of a panel that stand for something that can be selected: the first row, how many, and what.
-type Mark = (usize, usize, Target);
+pub(super) type Mark = (usize, usize, Target);
 
 /// The widest checkout-name column.
 const PLACE: usize = 20;
@@ -32,6 +32,8 @@ const STATS_WITHIN: u64 = 24 * 3600;
 const RECENT_ROOM: usize = 6;
 /// The rows of a running job without its output: who, the command, what it uses.
 const JOB_ROWS: usize = 3;
+/// From this many columns the header names every view; in fewer, only the one on show.
+const ROOMY: usize = 150;
 /// A job that has written nothing for this long is marked as quiet.
 const QUIET: Duration = Duration::from_secs(60);
 /// The usual time of a command is taken from this many of its newest runs, and said only from `USUAL_MIN` on;
@@ -59,13 +61,6 @@ impl View {
         } else {
             MUTED
         };
-        let mut l = Line::new(inner);
-        l.push(ink(pulse), "◆ ");
-        l.push(bold(ACCENT), "fgate");
-        l.push(ink(TEXT), "   ");
-        for (ink, text) in summary(running, snap.waiting.len(), snap.free, snap.low, failed) {
-            l.push(ink, &text);
-        }
         let (h, m, s) = job::local_time();
         let mode = if config.night {
             (
@@ -75,10 +70,41 @@ impl View {
         } else {
             (AMBER, "● day limits".to_string())
         };
+        let clock = format!("{h:02}:{m:02}:{s:02}");
+        // The left side is cut where the limits and the clock begin.
+        let right = width_of(&mode.1) + 3 + width_of(&clock);
+        let mut l = Line::new(inner.saturating_sub(right + 2));
+        l.push(ink(pulse), "◆ ");
+        l.push(bold(ACCENT), "fgate");
+        l.push(ink(TEXT), "   ");
+        // The views, each under its key; where there is little room, only the one on show by its name.
+        if self.interactive {
+            for (key, name, tab) in TABS {
+                let from = l.width;
+                if tab == self.tab {
+                    l.push(chip(Some(ACCENT)), &format!(" {key} {name} "));
+                } else if inner >= ROOMY {
+                    l.push(chip(None), &format!(" {key} "));
+                    l.push(ink(MUTED), &format!(" {name}"));
+                } else {
+                    l.push(chip(None), &format!(" {key} "));
+                }
+                f.hit(
+                    Area::new(margin + from, 1, l.width - from, 1),
+                    Target::Key(Key::Char(key)),
+                );
+                l.push(ink(TEXT), "  ");
+            }
+            l.push(ink(TEXT), " ");
+        }
+        for (ink, text) in summary(running, snap.waiting.len(), snap.free, snap.low, failed) {
+            l.push(ink, &text);
+        }
+        l.max = inner;
         l.right_many(&[
             (ink(mode.0), &mode.1),
             (ink(MUTED), "   "),
-            (ink(TEXT), &format!("{h:02}:{m:02}:{s:02}")),
+            (ink(TEXT), &clock),
         ]);
         f.spans(margin, 1, inner, &l.done());
     }
@@ -318,7 +344,7 @@ impl View {
 
     /// The rows of a panel drawn in `a` that stand for something: a click there selects it, and the selected one
     /// gets a bar at its left edge.
-    fn mark(&self, f: &mut Frame, a: Area, marks: &[Mark]) {
+    pub(super) fn mark(&self, f: &mut Frame, a: Area, marks: &[Mark]) {
         for (first, n, target) in marks {
             let shown = a.h.saturating_sub(2 + first).min(*n);
             if shown == 0 {
@@ -935,7 +961,8 @@ pub(super) struct RecentColumns {
 }
 
 impl RecentColumns {
-    pub(super) fn fit(runs: &[Done], width: usize) -> RecentColumns {
+    pub(super) fn fit<'a>(runs: impl IntoIterator<Item = &'a Done>, width: usize) -> RecentColumns {
+        let runs: Vec<&Done> = runs.into_iter().collect();
         let place = runs
             .iter()
             .map(|d| width_of(&d.place))

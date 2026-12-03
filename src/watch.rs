@@ -18,6 +18,7 @@
 //! view again at once from what was read last.
 
 mod detail;
+mod history;
 pub(crate) mod input;
 mod overview;
 mod screen;
@@ -65,9 +66,27 @@ enum Target {
     Waiter { pid: u32, since: u64 },
     /// A finished run, by `run_id`.
     Run(u64),
+    /// A checkout, in the checkouts view.
+    Place(String),
     /// A key shown on the screen: a click presses it.
     Key(Key),
 }
+
+/// The views to choose from in the header.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Tab {
+    #[default]
+    Overview,
+    History,
+    Checkouts,
+}
+
+/// Each view with the key that shows it, and its name.
+const TABS: [(char, &str, Tab); 3] = [
+    ('1', "overview", Tab::Overview),
+    ('2', "history", Tab::History),
+    ('3', "checkouts", Tab::Checkouts),
+];
 
 impl Target {
     fn job(class: Class, slot: usize, holder: &Entry) -> Target {
@@ -344,7 +363,16 @@ struct View {
     /// The first of the recent runs shown, and where their panel was drawn last.
     recent_from: usize,
     recent_area: Option<Area>,
-    /// The job, waiter or run opened from the overview.
+    /// The view on show, under whatever is opened.
+    tab: Tab,
+    /// The history view: the first run shown and where its list is, whether only failed runs are listed, the text
+    /// they are narrowed to, and what is being typed for that after `/`.
+    list_from: usize,
+    list_area: Option<Area>,
+    failed_only: bool,
+    filter: String,
+    filtering: Option<String>,
+    /// The job, waiter or run opened from the overview or the history.
     open: Option<Detail>,
     /// The keys are on show.
     help: bool,
@@ -472,6 +500,7 @@ impl View {
         let there = match &self.selected {
             None | Some(Target::Key(_)) => false,
             Some(Target::Run(id)) => self.run_ids.contains(id),
+            Some(Target::Place(_)) => self.tab == Tab::Checkouts,
             Some(live) => snap.live().contains(live),
         };
         if !there {
@@ -489,7 +518,11 @@ impl View {
                 self.open = Some(open);
                 f
             }
-            None => self.overview(snap, tick, cols, rows, &history),
+            None => match self.tab {
+                Tab::Overview => self.overview(snap, tick, cols, rows, &history),
+                Tab::History => self.history_view(snap, tick, cols, rows, &history),
+                Tab::Checkouts => self.checkouts_view(snap, tick, cols, rows, &history),
+            },
         };
         self.history = history;
         if self.help {
@@ -531,10 +564,17 @@ impl View {
                     });
                     return;
                 }
-                let over_recent = self
-                    .recent_area
-                    .is_some_and(|a| x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h);
-                if over_recent {
+                let over = |a: Option<Area>| {
+                    a.is_some_and(|a| x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h)
+                };
+                if self.tab == Tab::History && over(self.list_area) {
+                    // The view keeps it within what it lists.
+                    self.list_from = if up {
+                        self.list_from.saturating_sub(WHEEL)
+                    } else {
+                        self.list_from + WHEEL
+                    };
+                } else if self.tab == Tab::Overview && over(self.recent_area) {
                     // The overview keeps it within what the history holds.
                     self.recent_from = if up {
                         self.recent_from.saturating_sub(WHEEL)
@@ -562,6 +602,11 @@ impl View {
             match key {
                 Key::Char('?') if !typing => self.help = true,
                 Key::Char('m') if !typing => self.toggle_mouse(),
+                // Another view: this one closes for it.
+                Key::Char(c) if !typing && TABS.iter().any(|(key, _, _)| *key == c) => {
+                    self.close();
+                    self.key(key, snap);
+                }
                 _ => match open.key(key) {
                     Asks::Nothing => {}
                     Asks::Say(text) => self.say(&text),
@@ -579,7 +624,20 @@ impl View {
             }
             return;
         }
+        if self.tab == Tab::History && self.history_key(key) {
+            return;
+        }
         match key {
+            Key::Char(c @ '1'..='9') => {
+                if let Some((_, _, tab)) = TABS.iter().find(|(key, _, _)| *key == c) {
+                    self.show(*tab);
+                }
+            }
+            Key::Tab | Key::BackTab => {
+                let at = TABS.iter().position(|(_, _, tab)| *tab == self.tab);
+                let by = if key == Key::Tab { 1 } else { TABS.len() - 1 };
+                self.show(TABS[(at.unwrap_or(0) + by) % TABS.len()].2);
+            }
             Key::Up | Key::Char('k') => self.step(snap, -1),
             Key::Down | Key::Char('j') => self.step(snap, 1),
             Key::PageUp => self.step(snap, -PAGE),
@@ -595,8 +653,42 @@ impl View {
         }
     }
 
-    /// Opens what is selected.
+    /// Shows another of the views.
+    fn show(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.reveal = true;
+    }
+
+    /// What the arrows go through in the view on show, in its order.
+    fn targets(&self, snap: &Snapshot) -> Vec<Target> {
+        match self.tab {
+            Tab::Overview => {
+                let mut all = snap.live();
+                all.extend(self.run_ids.iter().map(|id| Target::Run(*id)));
+                all
+            }
+            Tab::History => self
+                .listed(&self.history)
+                .into_iter()
+                .map(|i| Target::Run(self.run_ids[i]))
+                .collect(),
+            Tab::Checkouts => history::checkouts(snap, &self.history, gate::now())
+                .into_iter()
+                .map(|c| Target::Place(c.place))
+                .collect(),
+        }
+    }
+
+    /// Opens what is selected: a job, a waiter or a run; a checkout's runs in the history.
     fn enter(&mut self, snap: &Snapshot) {
+        if let Some(Target::Place(place)) = &self.selected {
+            self.filter = place.clone();
+            self.failed_only = false;
+            self.list_from = 0;
+            self.selected = None;
+            self.show(Tab::History);
+            return;
+        }
         let opened = self
             .selected
             .as_ref()
@@ -626,29 +718,20 @@ impl View {
     /// Moves the selection `by` places through the running jobs, the waiters and the finished runs; from nothing
     /// selected, to the first of them.
     fn step(&mut self, snap: &Snapshot, by: isize) {
-        let live = snap.live();
-        let all = live.len() + self.run_ids.len();
-        if all == 0 {
+        let all = self.targets(snap);
+        if all.is_empty() {
             return;
         }
-        let at = match &self.selected {
-            Some(Target::Run(id)) => self
-                .run_ids
-                .iter()
-                .position(|i| i == id)
-                .map(|i| live.len() + i),
-            Some(target) => live.iter().position(|t| t == target),
-            None => None,
-        };
+        let at = self
+            .selected
+            .as_ref()
+            .and_then(|selected| all.iter().position(|t| t == selected));
         let to = match at {
-            Some(at) => at.saturating_add_signed(by).min(all - 1),
-            None if by == isize::MAX => all - 1,
+            Some(at) => at.saturating_add_signed(by).min(all.len() - 1),
+            None if by == isize::MAX => all.len() - 1,
             None => 0,
         };
-        self.selected = Some(match live.get(to) {
-            Some(target) => target.clone(),
-            None => Target::Run(self.run_ids[to - live.len()]),
-        });
+        self.selected = Some(all[to].clone());
         self.reveal = true;
     }
 
@@ -748,6 +831,10 @@ impl View {
         ];
         let always: &[(&str, &str)] = &[
             (
+                "1  2  3  Tab",
+                "the overview, the history, the checkouts; Tab goes round them",
+            ),
+            (
                 "m",
                 "give the mouse back to the terminal, to select text; again takes it back",
             ),
@@ -768,7 +855,29 @@ impl View {
             ("fgate peek <name>", "follow a job's output in a shell"),
             ("fgate status", "print the slots and the line once"),
         ];
-        let first = if self.open.is_some() { opened } else { keys };
+        let history: &[(&str, &str)] = &[
+            (
+                "↑ ↓  PgUp PgDn",
+                "select a run; Home and End, the newest and the oldest",
+            ),
+            ("Enter", "open the run: its facts and its output"),
+            ("f", "the failed runs only, or all again"),
+            (
+                "/",
+                "only the runs with a text in their checkout or command",
+            ),
+            ("Esc", "all runs again; then, select nothing"),
+        ];
+        let checkouts: &[(&str, &str)] = &[
+            ("↑ ↓", "select a checkout"),
+            ("Enter", "its runs, in the history"),
+        ];
+        let first = match (&self.open, self.tab) {
+            (Some(_), _) => opened,
+            (None, Tab::Overview) => keys,
+            (None, Tab::History) => history,
+            (None, Tab::Checkouts) => checkouts,
+        };
         let w = (f.w.saturating_sub(8)).min(96);
         let inner = w.saturating_sub(4);
         let mut rows = Rows::new();
@@ -1306,5 +1415,177 @@ mod tests {
             text.contains("spaceport · build slot 1") && text.contains("ended"),
             "{text}"
         );
+    }
+
+    /// Runs of three checkouts in the last hours, newest first; every fourth of `hub` failed.
+    fn day(now: u64) -> Vec<Done> {
+        (0..30)
+            .map(|i| Done {
+                ended: now - 60 * (i + 1),
+                class: "build".into(),
+                place: ["hub", "geothermal", "Smelter"][i as usize % 3].into(),
+                command: if i % 2 == 0 {
+                    "cargo test --workspace"
+                } else {
+                    "cargo clippy"
+                }
+                .into(),
+                ran: Duration::from_secs(100),
+                waited: Duration::from_secs(10),
+                peak: 1 << 30,
+                code: (i % 12 == 0) as i32,
+                summary: Default::default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_history_view_lists_all_runs_and_narrows_them() {
+        let (mut view, snap) = busy();
+        view.set_history(day(gate::now()));
+        press(&mut view, &snap, &[Key::Char('2')]);
+        assert_eq!(view.tab, Tab::History);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("╭─ history ─") && text.contains("30 runs"),
+            "{text}"
+        );
+        // The view on show is named in the header, and a click on another's key shows that one.
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(
+            f.row(1).contains(" 2 history ") && !f.row(1).contains("overview"),
+            "{}",
+            f.row(1)
+        );
+        let wide = view.draw(&snap, 0, 170, 40);
+        assert!(
+            wide.row(1)
+                .contains(" 1  overview   2 history    3  checkouts"),
+            "{}",
+            wide.row(1)
+        );
+
+        // The arrows go through the runs listed, and Enter opens one.
+        press(&mut view, &snap, &[Key::Down, Key::Down]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[1])));
+        press(&mut view, &snap, &[Key::Char('f')]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("3 runs (30 in all) · failed only"), "{text}");
+        press(&mut view, &snap, &[Key::Home, Key::Down]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[12])));
+        press(&mut view, &snap, &[Key::Enter]);
+        assert!(view.open.is_some());
+        // → in the opened run goes to the next one listed, not to the next of all.
+        press(&mut view, &snap, &[Key::Right, Key::Esc]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[24])));
+        assert_eq!(view.tab, Tab::History);
+
+        // A filter, typed: capitals count for nothing, a q is part of it, and it narrows as it is typed.
+        press(&mut view, &snap, &[Key::Char('f')]);
+        let typed: Vec<Key> = "/SMELTq".chars().map(Key::Char).collect();
+        press(&mut view, &snap, &typed);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("filter: SMELTq▏") && text.contains("no run is like that"),
+            "{text}"
+        );
+        assert!(!view.quit);
+        press(&mut view, &snap, &[Key::Backspace, Key::Enter]);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("10 runs (30 in all) · with \"SMELT\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("Smelter") && !text.contains("geothermal") && !text.contains("hub  ")
+        );
+        // Esc: first all runs again, then nothing selected.
+        press(&mut view, &snap, &[Key::Down, Key::Esc]);
+        assert!(view.filter.is_empty() && view.selected.is_some());
+        press(&mut view, &snap, &[Key::Esc]);
+        assert_eq!(view.selected, None);
+
+        // It scrolls to the selection and by the wheel; 1 and Tab go to the other views.
+        let f = view.draw(&snap, 0, 150, 20);
+        assert!(f.text().contains("1–11 of 30"));
+        view.handle(
+            Event::Wheel {
+                x: 20,
+                y: 8,
+                up: false,
+            },
+            &snap,
+        );
+        assert!(view.draw(&snap, 0, 150, 20).text().contains("4–14 of 30"));
+        press(&mut view, &snap, &[Key::End]);
+        assert!(view.draw(&snap, 0, 150, 20).text().contains("20–30 of 30"));
+        press(&mut view, &snap, &[Key::Tab]);
+        assert_eq!(view.tab, Tab::Checkouts);
+        press(&mut view, &snap, &[Key::Tab]);
+        assert_eq!(view.tab, Tab::Overview);
+        press(&mut view, &snap, &[Key::BackTab, Key::Char('1')]);
+        assert_eq!(view.tab, Tab::Overview);
+        let f = view.draw(&snap, 0, 150, 40);
+        let x = at(&f.row(1), " 2 ");
+        view.handle(Event::Click { x: x + 1, y: 1 }, &snap);
+        assert_eq!(view.tab, Tab::History);
+        // With a run opened, a view's key closes it and shows the view.
+        press(&mut view, &snap, &[Key::Down, Key::Enter, Key::Char('3')]);
+        assert!(view.open.is_none() && view.tab == Tab::Checkouts);
+    }
+
+    #[test]
+    fn the_checkouts_view_sums_up_each_checkout_and_leads_to_its_runs() {
+        let (mut view, snap) = busy();
+        view.set_history(day(gate::now()));
+        press(&mut view, &snap, &[Key::Char('3')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.text().contains("╭─ checkouts ─") && f.text().contains("5 in the last 24 h"));
+        // Those that run come first, then those that wait, then the others by their newest run.
+        let order: Vec<usize> = ["geothermal", "smelter", "spaceport", "hub", "Smelter"]
+            .iter()
+            .map(|place| row_with(&f, &format!("│ {place} ")))
+            .collect();
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "{order:?}\n{}",
+            f.text()
+        );
+        let row = f.row(order[0]);
+        assert!(
+            row.contains("runs in build 3") && row.contains("16m40s     1m40s"),
+            "{row}"
+        );
+        assert!(row.contains("   10       —  "), "{row}");
+        assert!(row.contains("2m ✓ cargo clippy"), "{row}");
+        assert!(f.row(order[2]).contains("#1 in build line 3"));
+        let hub = f.row(order[3]);
+        assert!(
+            hub.contains("—                        10       3  ")
+                && hub.contains("1m ✗ cargo test"),
+            "{hub}"
+        );
+
+        // Enter on a checkout shows its runs in the history.
+        press(
+            &mut view,
+            &snap,
+            &[Key::Down, Key::Down, Key::Down, Key::Down],
+        );
+        assert_eq!(view.selected, Some(Target::Place("hub".into())));
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.row(order[3]).contains("│▌hub"));
+        press(&mut view, &snap, &[Key::Enter]);
+        assert_eq!((view.tab, view.filter.as_str()), (Tab::History, "hub"));
+        assert!(shows(&mut view, &snap).contains("10 runs (30 in all) · with \"hub\""));
+        // A click selects a checkout, a second one opens it.
+        press(&mut view, &snap, &[Key::Char('3')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, "│ Smelter ");
+        view.handle(Event::Click { x: 30, y }, &snap);
+        assert_eq!(view.selected, Some(Target::Place("Smelter".into())));
+        view.draw(&snap, 0, 150, 40);
+        view.handle(Event::Click { x: 30, y }, &snap);
+        assert_eq!((view.tab, view.filter.as_str()), (Tab::History, "Smelter"));
     }
 }
