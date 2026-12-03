@@ -1,6 +1,7 @@
 #!/bin/bash
 # Uses fgate once on this system against a private folder: status, a gated command and its exit code, a --now
-# command while a build holds the only slot, the history, and two checkouts taking turns in one target directory.
+# command while a build holds the only slot, the history, the kept output and what it says, `fgate watch` ending a
+# waiter and a job, and two checkouts taking turns in one target directory.
 set -eu
 cargo build --locked -q
 F="$PWD/target/debug/fgate"
@@ -39,6 +40,46 @@ wait
 # Output that goes to a pipe is passed on unchanged and kept for `fgate peek`, also after the run.
 [ "$("$F" sh -c 'echo kept-line; echo err-line >&2' 2>/dev/null)" = "kept-line" ] || { echo "output not passed on"; exit 1; }
 "$F" peek "$(basename "$PWD")" | grep -q "err-line" || { echo "peek showed no kept output"; exit 1; }
+
+# The whole output of a run is kept beside its last lines, for `fgate watch` to scroll through.
+"$F" sh -c 'i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo "line $i"; done' > /dev/null
+log="$(ls -t "$FGATE_DIR"/output/runs/*.log | head -1)"
+[ "$(grep -c '^line ' "$log")" = 300 ] || { echo "the run's whole output was not kept: $log"; exit 1; }
+
+# What a test run's output says goes into its line of the history: three tests, one failed.
+"$F" sh -c 'echo "running 3 tests"; echo "test a ... ok"; echo "test b ... FAILED"; echo "test c ... ok"; exit 101' \
+    > /dev/null 2>&1 || true
+tail -1 "$FGATE_DIR/history.log" | grep -q '"f":1,"p":2,"t":3' ||
+    { tail -1 "$FGATE_DIR/history.log"; echo "the test counts are not in the history"; exit 1; }
+
+# `fgate watch` as one frame of text: a running job, its opened view with its output, and a waiter behind it,
+# which x and y take out of the line; then x and y end the job itself, and its run is recorded as ended from there.
+frame() { COLUMNS=150 LINES=40 "$F" watch --frame "$@"; }
+"$F" sh -c 'echo "test shown ... ok"; sleep 60' > /dev/null 2> "$FGATE_DIR/job.err" &
+sleep 2
+frame > "$FGATE_DIR/frame.txt"
+grep -q "1 running" "$FGATE_DIR/frame.txt" || { cat "$FGATE_DIR/frame.txt"; echo "watch shows no running job"; exit 1; }
+frame down enter > "$FGATE_DIR/frame.txt"
+grep -q "test shown ... ok" "$FGATE_DIR/frame.txt" ||
+    { cat "$FGATE_DIR/frame.txt"; echo "the opened job shows no output"; exit 1; }
+( set +e; "$F" sh -c 'echo never' > /dev/null 2>&1; echo $? > "$FGATE_DIR/waiter.code" ) &
+sleep 2
+frame down down x y > "$FGATE_DIR/frame.txt"
+grep -q "to leave the line" "$FGATE_DIR/frame.txt" ||
+    { cat "$FGATE_DIR/frame.txt"; echo "watch did not ask the waiter to leave"; exit 1; }
+sleep 3
+[ "$(cat "$FGATE_DIR/waiter.code" 2>/dev/null)" = 130 ] ||
+    { echo "the waiter did not leave the line: $(cat "$FGATE_DIR/waiter.code" 2>/dev/null)"; exit 1; }
+start=$(date +%s)
+frame down x y > "$FGATE_DIR/frame.txt"
+grep -q "to end its command" "$FGATE_DIR/frame.txt" ||
+    { cat "$FGATE_DIR/frame.txt"; echo "watch did not ask the job to end"; exit 1; }
+wait
+took=$(( $(date +%s) - start ))
+[ "$took" -le 15 ] || { echo "the job took ${took}s to end"; exit 1; }
+grep -q "ended from fgate watch" "$FGATE_DIR/job.err" || { cat "$FGATE_DIR/job.err"; echo "the job was not told"; exit 1; }
+tail -1 "$FGATE_DIR/history.log" | grep -q '"k":true' ||
+    { tail -1 "$FGATE_DIR/history.log"; echo "the ended run is not in the history"; exit 1; }
 
 # Two checkouts of one workspace share a target directory: each build cleans the other's crates there
 # (switch_clean) and keeps its own executable in its checkout (keep_bins).

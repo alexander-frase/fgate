@@ -1,169 +1,265 @@
-//! `fgate watch`: a live view of the gate in the terminal. Who holds each slot, what its job uses and its newest
-//! lines of output (`watch_lines`), who waits, the machine's memory and CPU, and the last commands that ran. It only
-//! reads what the gate keeps on disk, so it can be started and stopped at any time without touching anyone's place.
+//! `fgate watch`: a live view of the gate in the terminal. Who holds each slot, what its job uses, how far its
+//! build or its tests are and its newest lines of output (`watch_lines`), who waits, the machine's memory and CPU,
+//! and the last commands that ran. It reads what the gate keeps on disk, so it can be started and stopped at any
+//! time without touching anyone's place; it writes there only when asked to: a request for an fgate to end
+//! (`gate::ask_to_end`), and changed settings (`Config::store`).
 //!
 //! The screen is drawn as panels on a dark background, under a header that sums up the gate in a few chips (how
 //! many run and wait, free memory, recent failures). From `WIDE` columns the jobs and the recent runs fill a column
 //! on the left, and the machine, the line and the limits sit in a sidebar on the right; narrower, the machine goes on
-//! top and the line follows the jobs. Each frame is built whole as a grid of cells and written over the last one.
+//! top and the line follows the jobs. Each frame is built whole as a grid of cells, and the rows that changed are
+//! written over the last one's.
 //!
 //! The sidebar also sums up the last 24 hours from the history (`stats`): how many runs and how many failed, how
 //! busy the slots were, each class's run times and waits, and the longest, heaviest and busiest; narrower, that is
 //! one row under the machine.
+//!
+//! When its input is a terminal, the view takes keys and the mouse (`input`): the arrows or a click select a job, a
+//! waiter or a finished run, and Enter or a second click opens it (`detail`): its facts, and its output to scroll
+//! and search through; `x` ends a job or takes a waiter out of the line, after asking. The header names the other
+//! views: every run of the history and the checkouts of the last day (`history`), and the settings to change in
+//! place (`settings`). What the gate holds is read four times a second (`Snapshot`), as before; a key draws the
+//! view again at once from what was read last. `fgate watch --frame [keys]` prints one frame as text after the
+//! keys named, for tests.
+
+mod detail;
+mod history;
+pub(crate) mod input;
+mod overview;
+mod screen;
+mod settings;
+mod stats;
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::Config;
 use crate::gate::{self, CLASSES, Class, Done, Entry};
 use crate::output;
 use crate::sys::{self as job, QUIT};
+use detail::{Asks, Detail};
+use input::{Event, Key};
+use screen::*;
 
-/// How often the view redraws.
+/// How often the view reads what the gate holds, and draws again when nothing was pressed.
 const FRAME: Duration = Duration::from_millis(250);
 /// CPU and memory samples kept for the graphs (one a second): enough to fill a wide terminal.
 const HISTORY: usize = 150;
-/// The widest checkout-name column.
-const PLACE: usize = 20;
-/// From this many columns, the machine, the line and the limits go into a sidebar.
-const WIDE: usize = 122;
-/// The sidebar's width at `WIDE` columns; wider, it takes a quarter of the extra room, up to `SIDEBAR_MAX`.
-const SIDEBAR: usize = 38;
-const SIDEBAR_MAX: usize = 54;
-/// The command column of the recent runs keeps at least this much room; other columns go first.
-const COMMAND_ROOM: usize = 40;
-/// How far back the header counts failed runs.
-const FAILED_WITHIN: u64 = 600;
-/// How far back the stats look.
-const STATS_WITHIN: u64 = 24 * 3600;
-/// From this width the stats' class table has a median column.
-const MEDIAN_FROM: usize = 38;
-/// The rows of the recent runs' panel (a heading, three runs, its border) that the jobs' output lines leave free.
-const RECENT_ROOM: usize = 6;
-/// The rows of a running job without its output: who, the command, what it uses.
-const JOB_ROWS: usize = 3;
-const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// This often the whole screen is written again, in case something else wrote on the terminal.
+const WHOLE_EVERY: Duration = Duration::from_secs(5);
+/// How long a message in the last row stays.
+const FLASH: Duration = Duration::from_secs(5);
+/// How far Page Up and Page Down move the selection.
+const PAGE: isize = 10;
+/// How far one turn of the wheel scrolls a list.
+const WHEEL: usize = 3;
+/// An fgate that has not ended this long after it was asked to cannot hear the request: it is an older version.
+const UNHEARD: Duration = Duration::from_secs(8);
 
-type Rgb = (u8, u8, u8);
+/// Own screen, no cursor, a window title; and back.
+const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b]0;fgate watch\x07";
+const LEAVE: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
 
-/// The screen's background, the panels' and every other row's in a list.
-const BASE: Rgb = (15, 19, 25);
-const PANEL: Rgb = (19, 25, 33);
-const STRIPE: Rgb = (24, 31, 41);
-const TEXT: Rgb = (218, 226, 235);
-const MUTED: Rgb = (139, 156, 175);
-/// The empty part of a meter or graph.
-const TRACK: Rgb = (58, 68, 84);
-const ACCENT: Rgb = (255, 140, 60);
-const GREEN: Rgb = (90, 220, 130);
-const AMBER: Rgb = (245, 195, 70);
-const RED: Rgb = (245, 90, 90);
-const CYAN: Rgb = (95, 200, 235);
-const VIOLET: Rgb = (186, 164, 235);
-const NIGHT: Rgb = (150, 140, 255);
-/// Memory and CPU turn amber, then red, at these shares.
-const MEMORY_LEVELS: (f64, f64) = (0.7, 0.88);
-const CPU_LEVELS: (f64, f64) = (0.6, 0.85);
-const JOB_LEVELS: (f64, f64) = (0.75, 0.92);
-
-/// How a piece of text is drawn: its colour, whether bold, and a background of its own (a chip), if any.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Ink {
-    fg: Rgb,
-    bold: bool,
-    bg: Option<Rgb>,
+/// What a click or the selection can point at.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Target {
+    /// A running job: its slot, and the fgate that holds it.
+    Job { class: Class, slot: usize, pid: u32 },
+    /// A place in line: the fgate that waits, and since when.
+    Waiter { pid: u32, since: u64 },
+    /// A finished run, by `run_id`.
+    Run(u64),
+    /// A checkout, in the checkouts view.
+    Place(String),
+    /// A setting, by its place in `config::SETTINGS`, in the settings view.
+    Setting(usize),
+    /// A key shown on the screen: a click presses it.
+    Key(Key),
 }
 
-const fn ink(fg: Rgb) -> Ink {
-    Ink {
-        fg,
-        bold: false,
-        bg: None,
+/// The views to choose from in the header.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Tab {
+    #[default]
+    Overview,
+    History,
+    Checkouts,
+    Settings,
+}
+
+/// Each view with the key that shows it, and its name.
+const TABS: [(char, &str, Tab); 4] = [
+    ('1', "overview", Tab::Overview),
+    ('2', "history", Tab::History),
+    ('3', "checkouts", Tab::Checkouts),
+    ('4', "settings", Tab::Settings),
+];
+
+impl Target {
+    fn job(class: Class, slot: usize, holder: &Entry) -> Target {
+        Target::Job {
+            class,
+            slot,
+            pid: holder.pid,
+        }
+    }
+
+    fn waiter(waiter: &Entry) -> Target {
+        Target::Waiter {
+            pid: waiter.pid,
+            since: waiter.since,
+        }
     }
 }
 
-const fn bold(fg: Rgb) -> Ink {
-    Ink {
-        fg,
-        bold: true,
-        bg: None,
+/// A number for a finished run, the same as long as the history holds it.
+fn run_id(d: &Done) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (d.ended, &d.class, &d.place, &d.command).hash(&mut h);
+    (d.ran, d.waited, d.peak, d.code).hash(&mut h);
+    h.finish()
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        None => live(),
+        Some("--frame") => frame(&args[1..]),
+        Some(other) => {
+            eprintln!("fgate watch: unknown option {other}");
+            ExitCode::from(2)
+        }
     }
 }
 
-/// Text on a background of its own: `color` tinted for a state, or muted on a plain chip.
-fn chip(color: Option<Rgb>) -> Ink {
-    match color {
-        Some(c) => Ink {
-            fg: c,
-            bold: true,
-            bg: Some(blend(c, BASE, 0.16)),
-        },
-        None => Ink {
-            fg: MUTED,
-            bold: false,
-            bg: Some(STRIPE),
-        },
-    }
-}
-
-/// A key or command, drawn like a keycap.
-const KEYCAP: Ink = Ink {
-    fg: TEXT,
-    bold: true,
-    bg: Some(STRIPE),
-};
-
-/// Pieces of text in their inks, making one row.
-type Spans = Vec<(Ink, String)>;
-
-/// A panel's rows: each row's text and its background.
-type Rows = Vec<(Spans, Rgb)>;
-
-pub fn run() -> ExitCode {
+/// The view, until Ctrl+C, `q` or the terminal closing.
+fn live() -> ExitCode {
     job::catch_quit();
+    let terminal = job::Terminal::open();
     let mut stdout = std::io::stdout();
-    // Own screen, no cursor, a window title.
-    let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b]0;fgate watch\x07");
+    let _ = write!(stdout, "{ENTER}");
+    // Should the view panic, its message belongs on the terminal's own screen, not on the one about to go.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut out = std::io::stdout();
+        let _ = write!(out, "{LEAVE}");
+        let _ = out.flush();
+        hook(info);
+    }));
 
-    let mut view = View::default();
+    let mut view = View {
+        interactive: terminal.is_some(),
+        mouse: true,
+        ..View::default()
+    };
+    let mut screen = Screen::default();
+    let mut snap = Snapshot::read(Config::load());
+    view.look(&snap);
+    let mut read = Instant::now();
+    let mut whole = Instant::now();
     let mut tick = 0usize;
-    while !QUIT.load(Ordering::SeqCst) {
-        let config = Config::load();
-        view.sample();
+    while !QUIT.load(Ordering::SeqCst) && !view.quit {
+        if read.elapsed() >= FRAME {
+            snap = Snapshot::read(Config::load());
+            view.look(&snap);
+            read = Instant::now();
+            tick += 1;
+            if whole.elapsed() >= WHOLE_EVERY {
+                screen.forget();
+                whole = Instant::now();
+            }
+        }
         let (cols, rows) = job::console_size();
-        let frame = view.draw(&config, tick, cols.max(40), rows.max(10));
-        let _ = stdout.write_all(frame.render().as_bytes());
-        let _ = stdout.flush();
-        tick += 1;
-        std::thread::sleep(FRAME);
+        let frame = view.draw(&snap, tick, cols.max(40), rows.max(10));
+        let out = screen.update(&frame);
+        if !out.is_empty() {
+            let _ = stdout.write_all(out.as_bytes());
+            let _ = stdout.flush();
+        }
+
+        // Until the next reading, or a key or the mouse before that.
+        let wait = FRAME.saturating_sub(read.elapsed());
+        let Some(terminal) = &terminal else {
+            std::thread::sleep(wait);
+            continue;
+        };
+        let mouse = view.mouse;
+        match terminal.events.recv_timeout(wait) {
+            Ok(event) => {
+                view.handle(event, &snap);
+                while let Ok(event) = terminal.events.try_recv() {
+                    view.handle(event, &snap);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+        }
+        if view.mouse != mouse {
+            terminal.mouse(view.mouse);
+        }
     }
-    let _ = write!(stdout, "\x1b[0m\x1b[?25h\x1b[?1049l");
+    drop(terminal);
+    let _ = write!(stdout, "{LEAVE}");
     let _ = stdout.flush();
     ExitCode::SUCCESS
 }
 
-/// What the view remembers between frames: the CPU and memory history, and each job's last CPU reading.
-#[derive(Default)]
-struct View {
-    cpu: VecDeque<f64>,
-    memory: VecDeque<f64>,
-    last_cpu: Option<(u64, u64)>,
-    last_sample: Option<Instant>,
-    /// Per running job (slot file text's start): its CPU time and when it was read, and its share since.
-    jobs: HashMap<(String, u64), (u64, Instant, f64)>,
-    /// Why there are no memory and CPU ceilings on this system, if there aren't (asked once).
-    no_ceilings: Option<Option<String>>,
-    /// The whole history, newest first, read again only when the file changes.
-    history: Vec<Done>,
-    history_stamp: Option<(SystemTime, u64)>,
+/// `fgate watch --frame [keys…]`: one frame as plain text, after these keys and clicks (`down`, `enter`, `q`,
+/// `click:12,5`, `wheel:12,5,up`). The size is the terminal's, or `COLUMNS` × `LINES` when the text goes elsewhere.
+/// For checking the view where nobody can look at it: tests, and scripts.
+fn frame(keys: &[String]) -> ExitCode {
+    let snap = Snapshot::read(Config::load());
+    let mut view = View {
+        interactive: true,
+        mouse: true,
+        ..View::default()
+    };
+    view.look(&snap);
+    let (cols, rows) = job::console_size();
+    let (cols, rows) = (cols.max(40), rows.max(10));
+    for key in keys {
+        let Some(event) = event_named(key) else {
+            eprintln!("fgate watch --frame: unknown key {key}");
+            return ExitCode::from(2);
+        };
+        // Drawn first: a click means what the frame before it showed there.
+        view.draw(&snap, 0, cols, rows);
+        view.handle(event, &snap);
+    }
+    print!("{}", view.draw(&snap, 0, cols, rows).text());
+    ExitCode::SUCCESS
 }
 
-/// What one frame shows, read once.
-struct State {
+/// An event as `--frame` takes it: a key's name, `click:x,y` or `wheel:x,y,up`.
+fn event_named(name: &str) -> Option<Event> {
+    let at = |text: &str| {
+        let mut n = text.split(',');
+        let x = n.next()?.parse().ok()?;
+        let y = n.next()?.parse().ok()?;
+        Some((x, y, n.next().map(str::to_string)))
+    };
+    if let Some(rest) = name.strip_prefix("click:") {
+        let (x, y, _) = at(rest)?;
+        return Some(Event::Click { x, y });
+    }
+    if let Some(rest) = name.strip_prefix("wheel:") {
+        let (x, y, way) = at(rest)?;
+        let up = way.as_deref() != Some("down");
+        return Some(Event::Wheel { x, y, up });
+    }
+    Key::named(name).map(Event::Key)
+}
+
+/// What the gate holds at one moment, read once for the frames until the next reading.
+struct Snapshot {
+    config: Config,
     slots: Vec<(Class, Vec<Option<Entry>>)>,
+    /// What each slot's holder keeps of its output, slot by slot as `slots`.
+    outputs: Vec<Vec<Option<output::Kept>>>,
     waiting: Vec<(Class, Entry)>,
     total: u64,
     free: u64,
@@ -171,6 +267,148 @@ struct State {
     low: bool,
     /// Waiters are held for memory, not for a slot.
     held: bool,
+    /// The solo run going now has handed the machine back.
+    handed_back: bool,
+}
+
+impl Snapshot {
+    fn read(config: Config) -> Snapshot {
+        let slots: Vec<(Class, Vec<Option<Entry>>)> = CLASSES
+            .iter()
+            .map(|&c| (c, gate::slots(&config, c)))
+            .collect();
+        let waiting: Vec<(Class, Entry)> = CLASSES
+            .iter()
+            .flat_map(|&c| gate::line(&config, c).into_iter().map(move |e| (c, e)))
+            .collect();
+        let outputs = slots
+            .iter()
+            .map(|(class, holders)| {
+                let kept = |(i, e): (usize, &Option<Entry>)| {
+                    e.as_ref().and_then(|e| output::kept(&config, *class, i, e))
+                };
+                holders.iter().enumerate().map(kept).collect()
+            })
+            .collect();
+        let (total, free) = job::memory();
+        let low = free < config.min_free_gb as u64 * (1 << 30);
+        let running = slots.iter().flat_map(|(_, s)| s.iter().flatten()).count();
+        Snapshot {
+            held: !waiting.is_empty() && low && (config.night || running > 0),
+            handed_back: gate::handed_back(&config),
+            slots,
+            outputs,
+            waiting,
+            total,
+            free,
+            low,
+            config,
+        }
+    }
+
+    /// The memory ceiling of a job of `class`, in bytes: the whole machine's memory where there is none.
+    fn ceiling(&self, class: Class) -> u64 {
+        match self.config.mem_gb_for(class) {
+            0 => self.total,
+            gb => gb as u64 * (1 << 30),
+        }
+    }
+
+    /// How many jobs run.
+    fn running(&self) -> usize {
+        self.slots
+            .iter()
+            .flat_map(|(_, s)| s.iter().flatten())
+            .count()
+    }
+
+    /// The running jobs, then the waiters, in the order the overview shows them.
+    fn live(&self) -> Vec<Target> {
+        let jobs = self.slots.iter().flat_map(|(class, holders)| {
+            holders
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| h.as_ref().map(|e| Target::job(*class, i, e)))
+        });
+        let waiters = self.waiting.iter().map(|(_, e)| Target::waiter(e));
+        jobs.chain(waiters).collect()
+    }
+}
+
+/// A job to end or a waiter to take out of its line, as the question before it names them.
+struct Ending {
+    pid: u32,
+    since: u64,
+    place: String,
+    command: String,
+    waiter: bool,
+}
+
+/// What the view has seen of one running job.
+#[derive(Default)]
+struct Samples {
+    /// Its CPU time when it was read last, and when that was.
+    cpu_time: u64,
+    at: Option<Instant>,
+    /// Its share of the whole machine's CPU since the reading before.
+    share: Option<f64>,
+    /// Its memory, as a share of its ceiling, and its CPU share, one a second.
+    memory: VecDeque<f64>,
+    cpu: VecDeque<f64>,
+}
+
+/// What the view remembers between frames: the CPU and memory history, each job's last CPU reading, the history,
+/// and what the person at the terminal has selected and opened.
+#[derive(Default)]
+struct View {
+    cpu: VecDeque<f64>,
+    memory: VecDeque<f64>,
+    last_cpu: Option<(u64, u64)>,
+    last_sample: Option<Instant>,
+    /// What the view has seen of each running job, by its checkout and since when it holds its slot.
+    jobs: HashMap<(String, u64), Samples>,
+    /// Why there are no memory and CPU ceilings on this system, if there aren't (asked once).
+    no_ceilings: Option<Option<String>>,
+    /// The whole history, newest first, read again only when the file changes, and each run's `run_id`.
+    history: Vec<Done>,
+    run_ids: Vec<u64>,
+    history_stamp: Option<(SystemTime, u64)>,
+
+    /// Keys and the mouse reach the view (its input is a terminal).
+    interactive: bool,
+    /// The view has the mouse; otherwise the terminal does, to select text with.
+    mouse: bool,
+    selected: Option<Target>,
+    /// A key moved the selection: the lists scroll so that it shows.
+    reveal: bool,
+    /// The first of the recent runs shown, and where their panel was drawn last.
+    recent_from: usize,
+    recent_area: Option<Area>,
+    /// The view on show, under whatever is opened.
+    tab: Tab,
+    /// The history view: the first run shown and where its list is, whether only failed runs are listed, the text
+    /// they are narrowed to, and what is being typed for that after `/`.
+    list_from: usize,
+    list_area: Option<Area>,
+    failed_only: bool,
+    filter: String,
+    filtering: Option<String>,
+    /// The settings view: the file's values and what was changed here.
+    edits: settings::Edits,
+    /// The job, waiter or run opened from the overview or the history.
+    open: Option<Detail>,
+    /// The question on show before a job is ended or a waiter taken out of its line.
+    confirm: Option<Ending>,
+    /// The fgates asked to end, by process and since when they hold their slot or wait, and when they were asked.
+    asked: Vec<(u32, u64, Instant)>,
+    /// The keys are on show.
+    help: bool,
+    /// What a click meant in the frame drawn last.
+    hits: Vec<(Area, Target)>,
+    /// A message for the last row, and since when it shows.
+    flash: Option<(String, Instant)>,
+    /// `q` was pressed.
+    quit: bool,
 }
 
 impl View {
@@ -196,1115 +434,711 @@ impl View {
         }
     }
 
-    /// A running job's share of the whole machine's CPU, from how its CPU time grew.
-    fn job_cpu(&mut self, key: (String, u64), cpu: u64) -> Option<f64> {
+    /// Takes each running job's memory and CPU once a second, and forgets the jobs that have ended.
+    fn sample_jobs(&mut self, snap: &Snapshot) {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-        let now = Instant::now();
-        match self.jobs.get(&key).copied() {
-            Some((c0, t0, share)) => {
-                let secs = now.duration_since(t0).as_secs_f64();
-                if secs < 1.5 {
-                    // Not known yet (NaN) until a second reading.
-                    return Some(share).filter(|s| !s.is_nan());
+        let mut running = Vec::new();
+        for (class, holders) in &snap.slots {
+            for e in holders.iter().flatten() {
+                let key = (e.place.clone(), e.since);
+                running.push(key.clone());
+                let Some(usage) = e.usage else {
+                    continue;
+                };
+                let seen = self.jobs.entry(key).or_default();
+                let secs = seen.at.map(|at| at.elapsed().as_secs_f64());
+                match secs {
+                    // The job says what it uses once a second: read sooner, its CPU time may not have moved.
+                    Some(secs) if secs < 1.5 => continue,
+                    Some(secs) => {
+                        let used = usage.cpu.saturating_sub(seen.cpu_time) as f64 / 1e7;
+                        let share = (used / secs / threads).clamp(0.0, 1.0);
+                        seen.share = Some(share);
+                        push(&mut seen.cpu, share);
+                    }
+                    None => {}
                 }
-                let share = (cpu.saturating_sub(c0) as f64 / 1e7 / secs / threads).clamp(0.0, 1.0);
-                self.jobs.insert(key, (cpu, now, share));
-                Some(share)
-            }
-            None => {
-                self.jobs.insert(key, (cpu, now, f64::NAN));
-                None
+                let memory = if usage.memory > 0 {
+                    usage.memory
+                } else {
+                    usage.peak
+                };
+                push(
+                    &mut seen.memory,
+                    memory as f64 / snap.ceiling(*class).max(1) as f64,
+                );
+                seen.cpu_time = usage.cpu;
+                seen.at = Some(Instant::now());
             }
         }
-        .filter(|s| !s.is_nan())
+        self.jobs.retain(|key, _| running.contains(key));
+    }
+
+    /// A running job's share of the whole machine's CPU, once it is known.
+    fn job_share(&self, e: &Entry) -> Option<f64> {
+        self.jobs.get(&(e.place.clone(), e.since))?.share
+    }
+
+    /// A running job's memory and CPU over the time the view has seen it, as two small graphs on one row.
+    fn job_graphs(&self, e: &Entry, width: usize) -> Option<Spans> {
+        let seen = self.jobs.get(&(e.place.clone(), e.since))?;
+        if seen.memory.len() < 2 {
+            return None;
+        }
+        let each = (width.saturating_sub(40) / 2).clamp(8, 60);
+        let mut l = Line::new(width);
+        l.push(ink(MUTED), "  mem ");
+        l.push(ink(GREEN), &sparkline(&seen.memory, each));
+        l.push(ink(MUTED), "  cpu ");
+        l.push(ink(CYAN), &sparkline(&seen.cpu, each));
+        l.push(
+            ink(MUTED),
+            &format!("  the last {}", span(seen.memory.len().min(each))),
+        );
+        Some(l.done())
+    }
+
+    /// Looks at the machine, the jobs, the history and what is opened again: once for each reading of the gate.
+    fn look(&mut self, snap: &Snapshot) {
+        self.sample();
+        self.sample_jobs(snap);
+        self.load_history(&snap.config);
+        if let Some(open) = &mut self.open {
+            open.refresh(snap);
+        }
+        // The file may have been changed elsewhere.
+        if self.tab == Tab::Settings {
+            self.edits.read(&snap.config);
+        }
+        self.follow_requests(snap);
     }
 
     /// Reads the history again if it changed since the last frame.
     fn load_history(&mut self, config: &Config) {
         let stamp = gate::history_stamp(config);
         if stamp.is_none() || stamp != self.history_stamp {
-            self.history = gate::history(config, usize::MAX);
+            self.set_history(gate::history(config, usize::MAX));
             self.history_stamp = stamp;
         }
     }
 
-    fn draw(&mut self, config: &Config, tick: usize, cols: usize, rows: usize) -> Frame {
-        self.load_history(config);
+    fn set_history(&mut self, history: Vec<Done>) {
+        self.run_ids = history.iter().map(run_id).collect();
+        self.history = history;
+    }
+
+    fn draw(&mut self, snap: &Snapshot, tick: usize, cols: usize, rows: usize) -> Frame {
+        // What is selected may be gone: a job that ended, a run the history no longer holds.
+        let there = match &self.selected {
+            None | Some(Target::Key(_)) => false,
+            Some(Target::Run(id)) => self.run_ids.contains(id),
+            Some(Target::Place(_)) => self.tab == Tab::Checkouts,
+            Some(Target::Setting(_)) => self.tab == Tab::Settings,
+            Some(live) => snap.live().contains(live),
+        };
+        if !there {
+            self.selected = None;
+        }
         // Taken out for the frame, so the panels can borrow the view.
         let history = std::mem::take(&mut self.history);
-        let f = self.draw_with(config, tick, cols, rows, &history);
+        let mut f = match self.open.take() {
+            Some(mut open) => {
+                let mut f = Frame::new(cols, rows);
+                self.header(&mut f, snap, tick, &history);
+                let body = Area::new(2, 3, cols - 4, rows.saturating_sub(6));
+                open.draw(self, &mut f, body, snap, &history, &self.run_ids);
+                self.footer(&mut f, &snap.config, &open.keys(), open.typed());
+                self.open = Some(open);
+                f
+            }
+            None => match self.tab {
+                Tab::Overview => self.overview(snap, tick, cols, rows, &history),
+                Tab::History => self.history_view(snap, tick, cols, rows, &history),
+                Tab::Checkouts => self.checkouts_view(snap, tick, cols, rows, &history),
+                Tab::Settings => self.settings_view(snap, tick, cols, rows, &history),
+            },
+        };
         self.history = history;
+        self.confirm_box(&mut f);
+        if self.help {
+            self.keys_box(&mut f);
+        }
+        self.reveal = false;
+        self.hits = std::mem::take(&mut f.hits);
         f
     }
 
-    fn draw_with(
-        &mut self,
-        config: &Config,
-        tick: usize,
-        cols: usize,
-        rows: usize,
-        history: &[Done],
-    ) -> Frame {
-        let mut f = Frame::new(cols, rows);
-        let slots: Vec<(Class, Vec<Option<Entry>>)> = CLASSES
-            .iter()
-            .map(|&c| (c, gate::slots(config, c)))
-            .collect();
-        let waiting: Vec<(Class, Entry)> = CLASSES
-            .iter()
-            .flat_map(|&c| gate::line(config, c).into_iter().map(move |e| (c, e)))
-            .collect();
-        let running = slots
-            .iter()
-            .map(|(_, s)| s.iter().filter(|h| h.is_some()).count())
-            .sum::<usize>();
-        let (total, free) = job::memory();
-        let low = free < config.min_free_gb as u64 * (1 << 30);
-        let state = State {
-            held: !waiting.is_empty() && low && (config.night || running > 0),
-            slots,
-            waiting,
-            total,
-            free,
-            low,
-        };
-        let now = gate::now();
-        let failed = history
-            .iter()
-            .take_while(|d| now.saturating_sub(d.ended) <= FAILED_WITHIN)
-            .filter(|d| d.code != 0)
-            .count();
-        let stats = Stats::of(history, now.saturating_sub(STATS_WITHIN));
-
-        // Header: the gate at a glance on the left, the limits in force and the clock on the right.
-        let margin = 2;
-        let inner = cols - 2 * margin;
-        let pulse = if running > 0 && tick % 4 < 2 {
-            ACCENT
-        } else {
-            MUTED
-        };
-        let mut l = Line::new(inner);
-        l.push(ink(pulse), "◆ ");
-        l.push(bold(ACCENT), "fgate");
-        l.push(ink(TEXT), "   ");
-        for (ink, text) in summary(running, state.waiting.len(), free, low, failed) {
-            l.push(ink, &text);
+    /// What the person at the terminal did, against what the last frame showed.
+    fn handle(&mut self, event: Event, snap: &Snapshot) {
+        match event {
+            Event::Key(key) => self.key(key, snap),
+            Event::Click { x, y } => {
+                if self.help {
+                    self.help = false;
+                    return;
+                }
+                let inside = |a: &Area| x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h;
+                let target = self.hits.iter().rev().find(|(a, _)| inside(a));
+                if self.confirm.is_some() {
+                    // An answer, or a click beside the question, which leaves things as they are.
+                    match target.map(|(_, t)| t.clone()) {
+                        Some(Target::Key(key @ Key::Char('y' | 'n'))) => self.key(key, snap),
+                        _ => self.confirm = None,
+                    }
+                    return;
+                }
+                match target.map(|(_, t)| t.clone()) {
+                    Some(Target::Key(key)) => self.key(key, snap),
+                    // A click selects; a click on what is selected opens it.
+                    Some(target) if self.selected.as_ref() == Some(&target) => self.enter(snap),
+                    Some(target) => self.selected = Some(target),
+                    None => {}
+                }
+            }
+            Event::Wheel { x, y, up } => {
+                if self.help || self.confirm.is_some() {
+                    return;
+                }
+                if let Some(open) = &mut self.open {
+                    open.scroll(if up {
+                        -(WHEEL as isize)
+                    } else {
+                        WHEEL as isize
+                    });
+                    return;
+                }
+                let over = |a: Option<Area>| {
+                    a.is_some_and(|a| x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h)
+                };
+                if self.tab == Tab::History && over(self.list_area) {
+                    // The view keeps it within what it lists.
+                    self.list_from = if up {
+                        self.list_from.saturating_sub(WHEEL)
+                    } else {
+                        self.list_from + WHEEL
+                    };
+                } else if self.tab == Tab::Overview && over(self.recent_area) {
+                    // The overview keeps it within what the history holds.
+                    self.recent_from = if up {
+                        self.recent_from.saturating_sub(WHEEL)
+                    } else {
+                        self.recent_from + WHEEL
+                    };
+                } else {
+                    self.step(snap, if up { -1 } else { 1 });
+                }
+            }
+            Event::Resize => {}
         }
-        let (h, m, s) = job::local_time();
-        let mode = if config.night {
-            (
-                NIGHT,
-                format!("● night limits until {}:00", config.night_until),
-            )
-        } else {
-            (AMBER, "● day limits".to_string())
-        };
-        l.right_many(&[
-            (ink(mode.0), &mode.1),
-            (ink(MUTED), "   "),
-            (ink(TEXT), &format!("{h:02}:{m:02}:{s:02}")),
-        ]);
-        f.spans(margin, 1, inner, &l.done());
+    }
 
-        // Footer: what else there is, the version, and where the settings are.
+    fn key(&mut self, key: Key, snap: &Snapshot) {
+        if self.help {
+            // Any key puts the keys away; `q` still closes the view.
+            self.help = false;
+            self.quit = key == Key::Char('q');
+            return;
+        }
+        if let Some(ending) = self.confirm.take() {
+            // Only y ends it; any other key leaves things as they are.
+            if key == Key::Char('y') {
+                self.end(ending, snap);
+            }
+            return;
+        }
+        if let Some(open) = &mut self.open {
+            // While a search is typed, every character is part of it.
+            let typing = open.typing();
+            match key {
+                Key::Char('?') if !typing => self.help = true,
+                Key::Char('m') if !typing => self.toggle_mouse(),
+                Key::Char('x') if !typing => self.ask(snap),
+                // Another view: this one closes for it.
+                Key::Char(c) if !typing && TABS.iter().any(|(key, _, _)| *key == c) => {
+                    self.close();
+                    self.key(key, snap);
+                }
+                _ => match open.key(key) {
+                    Asks::Nothing => {}
+                    Asks::Say(text) => self.say(&text),
+                    Asks::Close => self.close(),
+                    Asks::Step(by) => {
+                        // Its neighbour in the overview's order; at either end it stays as it is.
+                        let here = open.target();
+                        self.selected = Some(here.clone());
+                        self.step(snap, by);
+                        if self.selected != Some(here) {
+                            self.enter(snap);
+                        }
+                    }
+                },
+            }
+            return;
+        }
+        if self.tab == Tab::History && self.history_key(key) {
+            return;
+        }
+        if self.tab == Tab::Settings && self.settings_key(key, snap) {
+            return;
+        }
+        match key {
+            Key::Char(c @ '1'..='9') => {
+                if let Some((_, _, tab)) = TABS.iter().find(|(key, _, _)| *key == c) {
+                    self.show(*tab);
+                }
+            }
+            Key::Tab | Key::BackTab => {
+                let at = TABS.iter().position(|(_, _, tab)| *tab == self.tab);
+                let by = if key == Key::Tab { 1 } else { TABS.len() - 1 };
+                self.show(TABS[(at.unwrap_or(0) + by) % TABS.len()].2);
+            }
+            Key::Up | Key::Char('k') => self.step(snap, -1),
+            Key::Down | Key::Char('j') => self.step(snap, 1),
+            Key::PageUp => self.step(snap, -PAGE),
+            Key::PageDown => self.step(snap, PAGE),
+            Key::Home => self.step(snap, isize::MIN),
+            Key::End => self.step(snap, isize::MAX),
+            Key::Enter => self.enter(snap),
+            Key::Char('x') => self.ask(snap),
+            Key::Esc => self.selected = None,
+            Key::Char('?') => self.help = true,
+            Key::Char('m') => self.toggle_mouse(),
+            Key::Char('q') => self.quit = true,
+            _ => {}
+        }
+    }
+
+    /// Shows another of the views.
+    fn show(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.reveal = true;
+    }
+
+    /// What the arrows go through in the view on show, in its order.
+    fn targets(&self, snap: &Snapshot) -> Vec<Target> {
+        match self.tab {
+            Tab::Overview => {
+                let mut all = snap.live();
+                all.extend(self.run_ids.iter().map(|id| Target::Run(*id)));
+                all
+            }
+            Tab::History => self
+                .listed(&self.history)
+                .into_iter()
+                .map(|i| Target::Run(self.run_ids[i]))
+                .collect(),
+            Tab::Checkouts => history::checkouts(snap, &self.history, gate::now())
+                .into_iter()
+                .map(|c| Target::Place(c.place))
+                .collect(),
+            Tab::Settings => (0..crate::config::SETTINGS.len())
+                .map(Target::Setting)
+                .collect(),
+        }
+    }
+
+    /// Asks whether to end what is opened or selected: a running job, or a place in line.
+    fn ask(&mut self, snap: &Snapshot) {
+        let target = match &self.open {
+            Some(open) => Some(open.target()),
+            None => self.selected.clone(),
+        };
+        let found = match &target {
+            Some(Target::Job { class, slot, pid }) => snap
+                .slots
+                .iter()
+                .find(|(c, _)| c == class)
+                .and_then(|(_, holders)| holders.get(*slot)?.as_ref())
+                .filter(|e| e.pid == *pid)
+                .map(|e| (e, false)),
+            Some(Target::Waiter { pid, since }) => snap
+                .waiting
+                .iter()
+                .find(|(_, e)| e.pid == *pid && e.since == *since)
+                .map(|(_, e)| (e, true)),
+            Some(Target::Run(_)) => {
+                return self.say("a finished run has nothing left to end");
+            }
+            _ => None,
+        };
+        match found {
+            Some((e, waiter)) => {
+                self.confirm = Some(Ending {
+                    pid: e.pid,
+                    since: e.since,
+                    place: e.place.clone(),
+                    command: e.command.clone(),
+                    waiter,
+                });
+            }
+            None => {
+                self.say("select a running job or a waiter first, with ↑↓ or a click: x ends it")
+            }
+        }
+    }
+
+    /// Leaves the request that was confirmed for the fgate it is for.
+    fn end(&mut self, ending: Ending, snap: &Snapshot) {
+        if !gate::ask_to_end(&snap.config, ending.pid, ending.since) {
+            return self.say("could not leave the request in fgate's folder: nothing was ended");
+        }
+        self.say(&if ending.waiter {
+            format!("asked {}'s fgate to leave the line", ending.place)
+        } else {
+            format!("asked {}'s fgate to end its command", ending.place)
+        });
+        self.asked.push((ending.pid, ending.since, Instant::now()));
+    }
+
+    /// Whether the fgate `e` was asked to end, and has not yet.
+    fn ending(&self, e: &Entry) -> bool {
+        self.asked
+            .iter()
+            .any(|(pid, since, _)| *pid == e.pid && *since == e.since)
+    }
+
+    /// Looks what became of the requests: one that was answered is done with; one that was not, after a while,
+    /// went to an fgate that cannot hear it, and is taken back.
+    fn follow_requests(&mut self, snap: &Snapshot) {
+        let live = |pid: u32, since: u64| {
+            let holders = snap.slots.iter().flat_map(|(_, h)| h.iter().flatten());
+            let mut all = holders.chain(snap.waiting.iter().map(|(_, e)| e));
+            all.find(|e| e.pid == pid && e.since == since)
+                .map(|e| e.place.clone())
+        };
+        let mut unheard = None;
+        self.asked
+            .retain(|(pid, since, at)| match live(*pid, *since) {
+                None => false,
+                Some(place) if at.elapsed() >= UNHEARD => {
+                    gate::forget_end(&snap.config, *pid, *since);
+                    unheard = Some(place);
+                    false
+                }
+                Some(_) => true,
+            });
+        if let Some(place) = unheard {
+            self.say(&format!(
+                "{place}'s fgate did not answer: it is an older version, which cannot be ended from here"
+            ));
+        }
+    }
+
+    /// The question before something is ended, in a box over the middle of the frame.
+    fn confirm_box(&self, f: &mut Frame) {
+        let Some(ending) = &self.confirm else {
+            return;
+        };
+        let w = (f.w.saturating_sub(8)).min(86);
+        let inner = w.saturating_sub(4);
+        let mut rows = Rows::new();
         let mut l = Line::new(inner);
-        for (key, what) in [
-            ("fgate peek <name>", "follow a job's output"),
-            ("fgate status", "print it once"),
-            ("Ctrl+C", "close"),
-        ] {
-            l.push(KEYCAP, &format!(" {key} "));
-            l.push(ink(MUTED), &format!(" {what}    "));
+        l.push(bold(CYAN), &ending.place);
+        l.push(
+            ink(MUTED),
+            if ending.waiter {
+                " waits in line with"
+            } else {
+                " runs"
+            },
+        );
+        rows.push((l.done(), PANEL));
+        for piece in detail::wrapped(&ending.command, inner).into_iter().take(3) {
+            rows.push((vec![(ink(TEXT), piece)], PANEL));
+        }
+        rows.push((Spans::new(), PANEL));
+        let mut l = Line::new(inner);
+        l.push(
+            ink(MUTED),
+            if ending.waiter {
+                "Its fgate leaves the line and ends, as if interrupted."
+            } else {
+                "Its fgate ends the command and everything it started, and records the run."
+            },
+        );
+        rows.push((l.done(), PANEL));
+        rows.push((Spans::new(), PANEL));
+        let mut l = Line::new(inner);
+        let mut caps = Vec::new();
+        let answers = [
+            (
+                "y",
+                Key::Char('y'),
+                if ending.waiter {
+                    "take it out"
+                } else {
+                    "end it"
+                },
+            ),
+            ("n", Key::Char('n'), "leave it"),
+        ];
+        for (cap, key, what) in answers {
+            let from = l.width;
+            l.push(KEYCAP, &format!(" {cap} "));
+            l.push(ink(MUTED), &format!(" {what}"));
+            caps.push((from, l.width - from, key));
+            l.push(ink(MUTED), "     ");
+        }
+        let answer_row = rows.len();
+        rows.push((l.done(), PANEL));
+        let h = (rows.len() + 2).min(f.h.saturating_sub(2));
+        let area = Area::new((f.w - w) / 2, (f.h - h) / 2, w, h);
+        let title = if ending.waiter {
+            "take it out of the line?"
+        } else {
+            "end this job?"
+        };
+        f.panel(area, title, &[], RED, &rows);
+        if answer_row + 2 < h {
+            for (x, w, key) in caps {
+                let at = Area::new(area.x + 2 + x, area.y + 1 + answer_row, w, 1);
+                f.hit(at, Target::Key(key));
+            }
+        }
+    }
+
+    /// Opens what is selected: a job, a waiter or a run; a checkout's runs in the history.
+    fn enter(&mut self, snap: &Snapshot) {
+        if let Some(Target::Place(place)) = &self.selected {
+            self.filter = place.clone();
+            self.failed_only = false;
+            self.list_from = 0;
+            self.selected = None;
+            self.show(Tab::History);
+            return;
+        }
+        if let Some(Target::Setting(_)) = self.selected {
+            self.edits.typing = Some(String::new());
+            return;
+        }
+        let opened = self
+            .selected
+            .as_ref()
+            .and_then(|target| Detail::open(target, snap, &self.history, &self.run_ids));
+        if opened.is_some() {
+            self.open = opened;
+        }
+    }
+
+    /// Back to the overview, with what was open selected there.
+    fn close(&mut self) {
+        if let Some(open) = self.open.take() {
+            self.selected = Some(open.target());
+            self.reveal = true;
+        }
+    }
+
+    fn toggle_mouse(&mut self) {
+        self.mouse = !self.mouse;
+        self.say(if self.mouse {
+            "the mouse selects jobs and runs again"
+        } else {
+            "the mouse is the terminal's again, to select text with: m takes it back"
+        });
+    }
+
+    /// Moves the selection `by` places through the running jobs, the waiters and the finished runs; from nothing
+    /// selected, to the first of them.
+    fn step(&mut self, snap: &Snapshot, by: isize) {
+        let all = self.targets(snap);
+        if all.is_empty() {
+            return;
+        }
+        let at = self
+            .selected
+            .as_ref()
+            .and_then(|selected| all.iter().position(|t| t == selected));
+        let to = match at {
+            Some(at) => at.saturating_add_signed(by).min(all.len() - 1),
+            None if by == isize::MAX => all.len() - 1,
+            None => 0,
+        };
+        self.selected = Some(all[to].clone());
+        self.reveal = true;
+    }
+
+    /// Shows a message in the last row for a while.
+    fn say(&mut self, text: &str) {
+        self.flash = Some((text.to_string(), Instant::now()));
+    }
+
+    /// The last rows: the keys of what is on show, each a place to click, with the version; then the newest
+    /// message, or where the settings are.
+    fn footer(
+        &mut self,
+        f: &mut Frame,
+        config: &Config,
+        keys: &[(&str, Key, &str)],
+        typed: Option<String>,
+    ) {
+        let margin = 2;
+        let inner = f.w - 2 * margin;
+        let y = f.h - 2;
+        let mut l = Line::new(inner);
+        let mut caps = Vec::new();
+        if self.interactive {
+            for (cap, key, what) in keys {
+                let from = l.width;
+                l.push(KEYCAP, &format!(" {cap} "));
+                l.push(ink(MUTED), &format!(" {what}"));
+                caps.push((from, l.width - from, *key));
+                l.push(ink(MUTED), "    ");
+            }
+        } else {
+            for (key, what) in [
+                ("fgate peek <name>", "follow a job's output"),
+                ("fgate status", "print it once"),
+                ("Ctrl+C", "close"),
+            ] {
+                l.push(KEYCAP, &format!(" {key} "));
+                l.push(ink(MUTED), &format!(" {what}    "));
+            }
         }
         let version = format!("fgate {}", env!("CARGO_PKG_VERSION"));
         if l.width + width_of(&version) <= inner {
             l.right(ink(MUTED), &version);
         }
-        f.spans(margin, rows - 2, inner, &l.done());
-        let settings = format!("settings  {}", config.file().display());
-        if width_of(&settings) <= inner {
-            f.spans(margin, rows - 1, inner, &[(ink(MUTED), settings)]);
-        }
-
-        // The body, between them.
-        let top = 3;
-        let height = rows.saturating_sub(top + 3);
-        let bottom = top + height;
-        let wide = cols >= WIDE;
-        let left = if wide {
-            let side_w = sidebar_width(cols);
-            let w = inner - side_w - 2;
-            let side = Area::new(margin + w + 2, top, side_w, height);
-            self.sidebar(&mut f, config, &state, &stats, history, side);
-            Area::new(margin, top, w, height)
-        } else {
-            let used = self.machine_across(
-                &mut f,
-                config,
-                &state,
-                &stats,
-                Area::new(margin, top, inner, height),
-            );
-            Area::new(
-                margin,
-                top + used + 1,
-                inner,
-                height.saturating_sub(used + 1),
-            )
-        };
-        let w = left.w - 4;
-
-        // Each running job's newest lines, and how many of them there is room for beside everything else.
-        let outputs: Vec<Vec<Option<output::Kept>>> = state
-            .slots
-            .iter()
-            .map(|(class, holders)| {
-                let kept = |(i, e): (usize, &Option<Entry>)| {
-                    e.as_ref().and_then(|e| output::kept(config, *class, i, e))
-                };
-                holders.iter().enumerate().map(kept).collect()
-            })
-            .collect();
-        let has: Vec<usize> = outputs
-            .iter()
-            .flatten()
-            .flatten()
-            .map(|k| k.newest(config.watch_lines).len())
-            .collect();
-        let mut others = RECENT_ROOM;
-        for (class, holders) in &state.slots {
-            let taken = holders.iter().filter(|h| h.is_some()).count();
-            let sometimes = sometimes(*class);
-            if taken > 0 || !sometimes {
-                let free = usize::from(!sometimes && taken < holders.len());
-                others += 2 + taken * JOB_ROWS + free;
+        f.spans(margin, y, inner, &l.done());
+        for (x, w, key) in caps {
+            if x + w <= inner {
+                f.hit(Area::new(margin + x, y, w, 1), Target::Key(key));
             }
         }
-        if !wide {
-            others += 2 + state.waiting.len();
-        }
-        let lines = lines_each(config.watch_lines, &has, left.h.saturating_sub(others));
 
-        // A panel for each kind of slot (`now` and `solo` only while one runs); the line too when there is no
-        // sidebar.
-        let mut panels: Vec<(&str, Spans, Rows)> = Vec::new();
-        for ((class, holders), kept) in state.slots.iter().zip(&outputs) {
-            let taken = holders.iter().filter(|h| h.is_some()).count();
-            let sometimes = sometimes(*class);
-            if sometimes && taken == 0 {
-                continue;
-            }
-            let mut rows = Rows::new();
-            let mut stripe = false;
-            for (i, holder) in holders.iter().enumerate() {
-                let Some(e) = holder else {
-                    continue;
-                };
-                let newest = kept[i].as_ref().map_or(Vec::new(), |k| k.newest(lines));
-                let mem_gb = config.mem_gb_for(*class);
-                let ceiling = if mem_gb > 0 {
-                    mem_gb as u64 * (1 << 30)
-                } else {
-                    total
-                };
-                let share = e
-                    .usage
-                    .and_then(|u| self.job_cpu((e.place.clone(), e.since), u.cpu));
-                let bg = if stripe { STRIPE } else { PANEL };
-                stripe = !stripe;
-                for row in holder_rows(e, i, tick, ceiling, share, &newest, w) {
-                    rows.push((row, bg));
-                }
-            }
-            if !sometimes {
-                if let Some(row) = free_row(holders, w) {
-                    rows.push((row, PANEL));
-                }
-            }
-            let mut status = vec![(
-                ink(if taken > 0 { TEXT } else { MUTED }),
-                format!("{taken}/{} busy", holders.len()),
-            )];
-            if *class == Class::Solo {
-                status.push(if gate::handed_back(config) {
-                    (ink(MUTED), " · handed back, others run beside it".into())
-                } else {
-                    (
-                        ink(AMBER),
-                        " · alone on the machine, nothing else starts".into(),
-                    )
-                });
-            }
-            let waiters = state.waiting.iter().filter(|(c, _)| c == class).count();
-            if waiters > 0 {
-                status.push((ink(AMBER), format!(" · {waiters} waiting")));
-            }
-            panels.push((class.name(), status, rows));
-        }
-        if !wide {
-            let queue = state
-                .waiting
-                .iter()
-                .enumerate()
-                .map(|(n, (class, e))| (waiting_row(n, *class, e, w), PANEL))
-                .collect();
-            panels.push(("line", line_status(&state, config), queue));
-        }
-
-        // One gap row between panels when there is room to spare for the recent runs.
-        let wanted: usize = panels.iter().map(|(_, _, r)| r.len() + 2).sum();
-        let gap = usize::from(wanted + panels.len() + 6 <= left.h);
-        let mut y = left.y;
-        for (title, status, rows) in &panels {
-            let room = bottom.saturating_sub(y);
-            if room < 2 {
-                break;
-            }
-            let h = (rows.len() + 2).min(room);
-            f.panel(Area::new(left.x, y, left.w, h), title, status, ACCENT, rows);
-            y += h + gap;
-        }
-
-        // What ran last, as much as fits.
-        let room = bottom.saturating_sub(y);
-        if room >= 4 {
-            let done = &history[..history.len().min(room - 3)];
-            let cols = RecentColumns::fit(done, w);
-            let mut rows = vec![(recent_heading(&cols, w), PANEL)];
-            if done.is_empty() {
-                rows.push((vec![(ink(MUTED), "nothing yet".to_string())], PANEL));
-            }
-            for (i, d) in done.iter().enumerate() {
-                let bg = if d.code != 0 {
-                    blend(RED, PANEL, 0.12)
-                } else if i % 2 == 1 {
-                    STRIPE
-                } else {
-                    PANEL
-                };
-                rows.push((recent_row(d, now, &cols, w), bg));
-            }
-            let status = vec![(ink(MUTED), format!("{} runs", done.len()))];
-            let h = (rows.len() + 2).min(room);
-            f.panel(
-                Area::new(left.x, y, left.w, h),
-                "recent",
-                &status,
-                ACCENT,
-                &rows,
-            );
-        }
-        f
-    }
-
-    /// The sidebar: the machine's memory and CPU with their history, the line, the stats, then the limits.
-    fn sidebar(
-        &mut self,
-        f: &mut Frame,
-        config: &Config,
-        state: &State,
-        stats: &Stats,
-        history: &[Done],
-        a: Area,
-    ) {
-        let w = a.w - 4;
-        let bottom = a.y + a.h;
-        let used = state.total.saturating_sub(state.free);
-        let frac = used as f64 / state.total.max(1) as f64;
-        let cpu = self.cpu.back().copied().unwrap_or(0.0);
-        let mut rows = Vec::new();
-
-        let mut l = Line::new(w);
-        l.push(ink(MUTED), "memory");
-        l.right(
-            ink(TEXT),
-            &format!("{} / {}", gate::size(used), gate::size(state.total)),
-        );
-        rows.push(l.done());
-        let mut l = Line::new(w);
-        l.meter(frac, w, MEMORY_LEVELS);
-        rows.push(l.done());
-        rows.extend(graph(&self.memory, w, MEMORY_LEVELS));
-        let mut l = Line::new(w);
-        l.push(
-            ink(if state.low { RED } else { MUTED }),
-            &format!("{} free", gate::size(state.free)),
-        );
-        l.right(ink(MUTED), &format!("last {}", span(w)));
-        rows.push(l.done());
-        rows.push(Spans::new());
-        let mut l = Line::new(w);
-        l.push(ink(MUTED), "cpu");
-        l.right(ink(TEXT), &format!("{:.0}%", cpu * 100.0));
-        rows.push(l.done());
-        let mut l = Line::new(w);
-        l.meter(cpu, w, CPU_LEVELS);
-        rows.push(l.done());
-        rows.extend(graph(&self.cpu, w, CPU_LEVELS));
-        let mut l = Line::new(w);
-        l.right(ink(MUTED), &format!("last {}", span(w)));
-        rows.push(l.done());
-
-        let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
-        let status = vec![(ink(MUTED), format!("{threads} threads"))];
-        let rows: Rows = rows.into_iter().map(|r| (r, PANEL)).collect();
-        let h = (rows.len() + 2).min(a.h);
-        f.panel(
-            Area::new(a.x, a.y, a.w, h),
-            "machine",
-            &status,
-            VIOLET,
-            &rows,
-        );
-        let mut y = a.y + h + 1;
-
-        // The line: each waiter's place, name and wait, then its command.
-        let mut queue = Rows::new();
-        if state.held {
-            let mut l = Line::new(w);
-            l.push(
-                ink(RED),
-                &format!("held: needs {} GB free", config.min_free_gb),
-            );
-            queue.push((l.done(), PANEL));
-        }
-        for (n, (class, e)) in state.waiting.iter().enumerate() {
-            let bg = if n % 2 == 1 { STRIPE } else { PANEL };
-            for row in queue_rows(n, *class, e, w) {
-                queue.push((row, bg));
-            }
-        }
-        if bottom.saturating_sub(y) >= 2 {
-            let h = (queue.len() + 2).min(bottom - y);
-            f.panel(
-                Area::new(a.x, y, a.w, h),
-                "line",
-                &line_status(state, config),
-                VIOLET,
-                &queue,
-            );
-            y += h + 1;
-        }
-
-        // The last 24 hours, as much as fits: the busy graph and the classes first.
-        if bottom.saturating_sub(y) >= 4 {
-            let now = gate::now();
-            // The jobs running now count towards the graph's newest columns too.
-            let running = state.slots.iter().flat_map(|(_, s)| s.iter().flatten());
-            let spans = history
-                .iter()
-                .map(|d| (d.ended.saturating_sub(d.ran.as_secs()), d.ended))
-                .chain(running.map(|e| (e.since, now)));
-            let slots: usize = state
-                .slots
-                .iter()
-                .filter(|(c, _)| matches!(c, Class::Build | Class::Gpu))
-                .map(|(_, s)| s.len())
-                .sum();
-            let load = busy(spans, now, STATS_WITHIN, w, slots);
-            let rows: Rows = stats_rows(stats, &load, slots, w)
-                .into_iter()
-                .map(|r| (r, PANEL))
-                .collect();
-            let h = (rows.len() + 2).min(bottom - y);
-            let status = vec![(ink(MUTED), "last 24 h".to_string())];
-            f.panel(Area::new(a.x, y, a.w, h), "stats", &status, VIOLET, &rows);
-            y += h + 1;
-        }
-
-        // The limits, last: they rarely change.
-        if bottom.saturating_sub(y) >= 3 {
-            let rows: Rows = self
-                .limits(config)
-                .into_iter()
-                .map(|(key, value)| {
-                    let mut l = Line::new(w);
-                    l.push(ink(MUTED), &format!("{key:<12}"));
-                    l.push(ink(TEXT), &value);
-                    (l.done(), PANEL)
-                })
-                .collect();
-            let h = (rows.len() + 2).min(bottom - y);
-            f.panel(Area::new(a.x, y, a.w, h), "limits", &[], VIOLET, &rows);
-        }
-    }
-
-    /// The limits in force, as (what, value).
-    fn limits(&mut self, config: &Config) -> Vec<(&'static str, String)> {
-        let no_ceilings = self.no_ceilings.get_or_insert_with(job::ceilings).clone();
-        let mut limits = Vec::new();
-        match &no_ceilings {
-            Some(why) => limits.push(("ceilings", format!("none ({why})"))),
-            None => {
-                limits.push(("per job", format!("{} GB memory", config.mem_gb)));
-                let cpu = if config.cpu_percent > 0 && config.cpu_percent < 100 {
-                    format!("≤ {}% of all threads", config.cpu_percent)
-                } else {
-                    "no ceiling".to_string()
-                };
-                limits.push(("cpu", cpu));
-            }
-        }
-        limits.push(("compiler", format!("{} jobs per command", config.jobs)));
-        limits.push((
-            "second job",
-            format!("waits below {} GB free", config.min_free_gb),
-        ));
-        limits.push((
-            "night",
-            format!("{}:00 until {}:00", config.night_from, config.night_until),
-        ));
-        limits
-    }
-
-    /// The machine across the top, for narrower terminals: memory and CPU with their history, the limits and the
-    /// last 24 hours each on one row. Says how many rows it took.
-    fn machine_across(
-        &mut self,
-        f: &mut Frame,
-        config: &Config,
-        state: &State,
-        stats: &Stats,
-        a: Area,
-    ) -> usize {
-        let w = a.w - 4;
-        let used = state.total.saturating_sub(state.free);
-        let frac = used as f64 / state.total.max(1) as f64;
-        let cpu = self.cpu.back().copied().unwrap_or(0.0);
-        let gauge = (w / 3).clamp(10, 36);
-        let mut rows = Vec::new();
-
-        let mut l = Line::new(w);
-        l.push(ink(MUTED), "memory ");
-        l.meter(frac, gauge, MEMORY_LEVELS);
-        l.push(
-            ink(TEXT),
-            &format!("  {} / {}", gate::size(used), gate::size(state.total)),
-        );
-        l.push(
-            ink(if state.low { RED } else { MUTED }),
-            &format!("  {} free", gate::size(state.free)),
-        );
-        let spark = w.saturating_sub(l.width + 12).min(HISTORY);
-        l.right_many(&[
-            (ink(MUTED), &sparkline(&self.memory, spark)),
-            (ink(MUTED), &format!("  {:>7}", span(spark))),
-        ]);
-        rows.push(l.done());
-
-        let mut l = Line::new(w);
-        l.push(ink(MUTED), "cpu    ");
-        l.meter(cpu, gauge, CPU_LEVELS);
-        l.push(ink(TEXT), &format!("  {:>3.0}%", cpu * 100.0));
-        l.right_many(&[
-            (ink(CYAN), &sparkline(&self.cpu, spark)),
-            (ink(MUTED), &format!("  {:>7}", span(spark))),
-        ]);
-        rows.push(l.done());
-
-        // The limits, short enough for one row.
-        let no_ceilings = self.no_ceilings.get_or_insert_with(job::ceilings).clone();
-        let mut limits = vec![match &no_ceilings {
-            Some(why) => format!("no memory or CPU ceilings ({why})"),
-            None => format!("{} GB per job", config.mem_gb),
-        }];
-        if no_ceilings.is_none() && config.cpu_percent > 0 && config.cpu_percent < 100 {
-            limits.push(format!("CPU ≤ {}%", config.cpu_percent));
-        }
-        limits.push(format!("{} jobs", config.jobs));
-        limits.push(format!(
-            "a second job waits below {} GB free",
-            config.min_free_gb
-        ));
-        let mut l = Line::new(w);
-        l.push(ink(MUTED), &limits.join(" · "));
-        rows.push(l.done());
-        rows.push(stats_row(stats, w));
-
-        let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
-        let status = vec![(ink(MUTED), format!("{threads} threads"))];
-        let rows: Rows = rows.into_iter().map(|r| (r, PANEL)).collect();
-        let h = (rows.len() + 2).min(a.h);
-        f.panel(
-            Area::new(a.x, a.y, a.w, h),
-            "machine",
-            &status,
-            VIOLET,
-            &rows,
-        );
-        h
-    }
-}
-
-/// The header's chips: how many run and wait, free memory, and recent failures (only when there are some).
-fn summary(running: usize, waiting: usize, free: u64, low: bool, failed: usize) -> Spans {
-    let mut chips = vec![
-        (format!("{running} running"), (running > 0).then_some(GREEN)),
-        (format!("{waiting} waiting"), (waiting > 0).then_some(AMBER)),
-        (format!("{} free", gate::size(free)), low.then_some(RED)),
-    ];
-    if failed > 0 {
-        chips.push((
-            format!("{failed} failed in {} min", FAILED_WITHIN / 60),
-            Some(RED),
-        ));
-    }
-    let mut spans = Spans::new();
-    for (text, color) in chips {
-        spans.push((chip(color), format!(" {text} ")));
-        spans.push((ink(TEXT), " ".to_string()));
-    }
-    spans
-}
-
-/// The line panel's status: how many wait.
-fn line_status(state: &State, config: &Config) -> Spans {
-    if state.waiting.is_empty() {
-        return vec![(ink(MUTED), "nobody waiting".to_string())];
-    }
-    let mut status = vec![(ink(AMBER), format!("{} waiting", state.waiting.len()))];
-    if state.held {
-        status.push((
-            ink(RED),
-            format!(" · held for {} GB free", config.min_free_gb),
-        ));
-    }
-    status
-}
-
-/// The free slots of a kind, on one row: `○ 0  ○ 1  free`.
-fn free_row(holders: &[Option<Entry>], width: usize) -> Option<Spans> {
-    let free: Vec<usize> = holders
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| h.is_none())
-        .map(|(i, _)| i)
-        .collect();
-    if free.is_empty() {
-        return None;
-    }
-    let mut l = Line::new(width);
-    for i in free {
-        l.push(ink(GREEN), "○ ");
-        l.push(ink(MUTED), &format!("{i}  "));
-    }
-    l.push(ink(MUTED), "free");
-    Some(l.done())
-}
-
-/// Whether a kind of slot has a panel only while one of its slots is taken.
-fn sometimes(class: Class) -> bool {
-    matches!(class, Class::Now | Class::Solo)
-}
-
-/// How many output lines each job shows: `want`, or fewer so that all jobs' lines fit in `room` rows, but at least
-/// one unless none are wanted. `has` is how many each job has to show, at most `want`.
-fn lines_each(want: usize, has: &[usize], room: usize) -> usize {
-    let most = has.iter().copied().max().unwrap_or(0).min(want);
-    (1..=most)
-        .rev()
-        .find(|&n| has.iter().map(|&h| h.min(n)).sum::<usize>() <= room)
-        .unwrap_or(want.min(1))
-}
-
-/// A slot's holder: who and how long, the command, what its job uses, and its newest lines of output when kept.
-/// The figures sit next to the name; the command and the output lines take the width.
-fn holder_rows(
-    e: &Entry,
-    index: usize,
-    tick: usize,
-    ceiling: u64,
-    share: Option<f64>,
-    newest: &[&str],
-    width: usize,
-) -> Vec<Spans> {
-    let mut rows = Vec::new();
-    let mut l = Line::new(width);
-    l.push(ink(ACCENT), &format!("{} ", SPINNER[tick % SPINNER.len()]));
-    l.push(ink(MUTED), &format!("slot {index}  "));
-    l.push(bold(CYAN), &format!("{:<PLACE$} ", e.place));
-    l.push(bold(TEXT), &gate::duration(e.age()));
-    rows.push(l.done());
-
-    let mut l = Line::new(width);
-    l.push(
-        ink(TEXT),
-        &format!("  {}", clip(&e.command, width.saturating_sub(2))),
-    );
-    rows.push(l.done());
-
-    match e.usage {
-        None => {
-            let mut l = Line::new(width);
-            l.push(
-                ink(MUTED),
-                "  (memory and CPU show once this fgate is the new version)",
-            );
-            rows.push(l.done());
-        }
-        Some(usage) => {
-            let now = if usage.memory > 0 {
-                usage.memory
-            } else {
-                usage.peak
-            };
-            let frac = now as f64 / ceiling.max(1) as f64;
-            let mut l = Line::new(width);
-            l.push(ink(MUTED), "  mem ");
-            l.meter(frac, (width / 4).clamp(8, 27), JOB_LEVELS);
-            l.push(
-                ink(TEXT),
-                &format!("  {} of {}", gate::size(now), gate::size(ceiling)),
-            );
-            l.push(ink(MUTED), &format!("  peak {}", gate::size(usage.peak)));
-            if let Some(share) = share {
-                l.push(ink(MUTED), "  cpu ");
-                l.push(
-                    ink(level(share, CPU_LEVELS)),
-                    &format!("{:.0}%", share * 100.0),
-                );
-            }
-            l.push(ink(MUTED), &format!("  {} procs", usage.processes));
-            rows.push(l.done());
-        }
-    }
-
-    for (i, line) in newest.iter().enumerate() {
-        let mut l = Line::new(width);
-        l.push(ink(MUTED), if i == 0 { "  › " } else { "    " });
-        l.push(ink(MUTED), &clip(line, width.saturating_sub(4)));
-        rows.push(l.done());
-    }
-    rows
-}
-
-/// A place in line on one row (no sidebar): its number, class and checkout, how long it has waited, the command.
-fn waiting_row(n: usize, class: Class, e: &Entry, width: usize) -> Spans {
-    let mut l = Line::new(width);
-    l.push(ink(AMBER), &format!("{:>2} ", n + 1));
-    l.push(ink(MUTED), &format!("{:<6}", class.name()));
-    l.push(
-        ink(CYAN),
-        &format!("{:<PLACE$} ", clip(&e.place, PLACE - 1)),
-    );
-    l.push(ink(AMBER), &format!("{:>7}  ", gate::duration(e.age())));
-    l.push(ink(TEXT), &clip(&e.command, width.saturating_sub(l.width)));
-    l.done()
-}
-
-/// The sidebar's width for a terminal `cols` wide (at least `WIDE`): it grows by a quarter of the columns past
-/// `WIDE`, so the jobs and recent runs keep most of the extra room.
-fn sidebar_width(cols: usize) -> usize {
-    (SIDEBAR + cols.saturating_sub(WIDE) / 4).min(SIDEBAR_MAX)
-}
-
-/// A place in line in the sidebar, on two rows: number, class, checkout and wait, then the command.
-fn queue_rows(n: usize, class: Class, e: &Entry, width: usize) -> [Spans; 2] {
-    let mut l = Line::new(width);
-    l.push(ink(AMBER), &format!("{:>2} ", n + 1));
-    l.push(ink(MUTED), &format!("{:<6}", class.name()));
-    let wait = gate::duration(e.age());
-    l.push(
-        ink(CYAN),
-        &clip(
-            &e.place,
-            width.saturating_sub(l.width + width_of(&wait) + 1),
-        ),
-    );
-    l.right(ink(AMBER), &wait);
-    let first = l.done();
-    let mut l = Line::new(width);
-    l.push(
-        ink(MUTED),
-        &format!("   {}", clip(&e.command, width.saturating_sub(3))),
-    );
-    [first, l.done()]
-}
-
-/// Which columns the recent runs show, and how wide, for the rows shown and the room there is: the checkout and
-/// the result as wide as their longest, and the class, then the peak, left out before the command gets too
-/// little room.
-#[derive(Debug, PartialEq, Eq)]
-struct RecentColumns {
-    class: bool,
-    peak: bool,
-    place: usize,
-    /// 0: no row has a result to show, and the column is left out.
-    note: usize,
-}
-
-impl RecentColumns {
-    fn fit(runs: &[Done], width: usize) -> RecentColumns {
-        let place = runs
-            .iter()
-            .map(|d| width_of(&d.place))
-            .max()
-            .unwrap_or(0)
-            .clamp(8, PLACE);
-        let note = runs.iter().map(|d| width_of(&note(d).0)).max().unwrap_or(0);
-        let mut cols = RecentColumns {
-            class: true,
-            peak: true,
-            place,
-            note: if note > 0 { note.max(6) } else { 0 },
-        };
-        if width.saturating_sub(cols.fixed()) < COMMAND_ROOM {
-            cols.class = false;
-        }
-        if width.saturating_sub(cols.fixed()) < COMMAND_ROOM {
-            cols.peak = false;
-        }
-        cols
-    }
-
-    /// The columns before the command.
-    fn fixed(&self) -> usize {
-        5 + 2
-            + if self.class { 6 } else { 0 }
-            + self.place
-            + 1
-            + 6
-            + if self.peak { 9 } else { 0 }
-            + 2
-            + if self.note > 0 { self.note + 2 } else { 0 }
-    }
-}
-
-/// A run's result to show: its exit code when it failed, how long it waited when that was long enough to say.
-fn note(d: &Done) -> (String, Rgb) {
-    if d.code != 0 {
-        (format!("exit {}", d.code), RED)
-    } else if d.waited.as_secs() >= 1 {
-        (format!("waited {}", gate::duration(d.waited)), MUTED)
-    } else {
-        (String::new(), MUTED)
-    }
-}
-
-/// The recent runs' column names, over `recent_row`'s columns.
-fn recent_heading(cols: &RecentColumns, width: usize) -> Spans {
-    let mut text = format!("{:>4}   ", "WHEN");
-    if cols.class {
-        text += &format!("{:<6}", "CLASS");
-    }
-    text += &format!("{:<w$} {:>6}", "CHECKOUT", "RAN", w = cols.place);
-    if cols.peak {
-        text += &format!("{:>9}", "PEAK");
-    }
-    text += "  ";
-    if cols.note > 0 {
-        text += &format!("{:<w$}  ", "RESULT", w = cols.note);
-    }
-    text += "COMMAND";
-    let mut l = Line::new(width);
-    l.push(ink(MUTED), &text);
-    l.done()
-}
-
-/// A finished run: how long ago, how it ended, its class and checkout, run time and peak memory, the exit code or
-/// the wait, then the command, which takes the rest of the width.
-fn recent_row(d: &Done, now: u64, cols: &RecentColumns, width: usize) -> Spans {
-    let mut l = Line::new(width);
-    let ago = Duration::from_secs(now.saturating_sub(d.ended));
-    l.push(ink(MUTED), &format!("{:>4} ", short_age(ago)));
-    if d.code == 0 {
-        l.push(ink(GREEN), "✓ ");
-    } else {
-        l.push(bold(RED), "✗ ");
-    }
-    if cols.class {
-        l.push(ink(MUTED), &format!("{:<6}", d.class));
-    }
-    l.push(
-        ink(TEXT),
-        &format!("{:<w$} ", clip(&d.place, cols.place), w = cols.place),
-    );
-    l.push(ink(MUTED), &format!("{:>6}", gate::duration(d.ran)));
-    if cols.peak {
-        let peak = if d.peak > 0 {
-            gate::size(d.peak)
-        } else {
-            String::new()
-        };
-        l.push(ink(MUTED), &format!("{peak:>9}"));
-    }
-    l.push(ink(MUTED), "  ");
-    if cols.note > 0 {
-        let (text, color) = note(d);
-        l.push(ink(color), &format!("{text:<w$}  ", w = cols.note));
-    }
-    l.push(ink(TEXT), &clip(&d.command, width.saturating_sub(l.width)));
-    l.done()
-}
-
-/// One class's figures in the stats.
-#[derive(Debug, PartialEq)]
-struct ClassStats {
-    name: String,
-    runs: usize,
-    failed: usize,
-    avg: Duration,
-    median: Duration,
-    /// The average wait, runs that didn't wait counting as none.
-    wait: Duration,
-}
-
-/// The runs in the history since some time, summed up.
-#[derive(Debug, Default, PartialEq)]
-struct Stats {
-    runs: usize,
-    failed: usize,
-    /// Each class that ran, in the order of `CLASSES`, any other name after them.
-    classes: Vec<ClassStats>,
-    /// How many runs waited at all, and the longest wait.
-    waited: usize,
-    longest_wait: Duration,
-    /// The longest run: its time, class and checkout.
-    longest: Option<(Duration, String, String)>,
-    /// The most memory one run took, and its checkout.
-    heaviest: Option<(u64, String)>,
-    /// The checkout whose runs took longest altogether, and how long.
-    busiest: Option<(String, Duration)>,
-}
-
-impl Stats {
-    /// The runs that ended after `since` (Unix seconds).
-    fn of(history: &[Done], since: u64) -> Stats {
-        let runs: Vec<&Done> = history.iter().filter(|d| d.ended > since).collect();
-        let mut names: Vec<&str> = CLASSES.iter().map(|c| c.name()).collect();
-        for d in &runs {
-            if !names.contains(&d.class.as_str()) {
-                names.push(&d.class);
-            }
-        }
-        let classes = names
-            .into_iter()
-            .filter_map(|name| {
-                let mine: Vec<&&Done> = runs.iter().filter(|d| d.class == name).collect();
-                let n = mine.len();
-                let mut ran: Vec<Duration> = mine.iter().map(|d| d.ran).collect();
-                ran.sort();
-                let median = match n {
-                    0 => return None,
-                    _ if n % 2 == 1 => ran[n / 2],
-                    _ => (ran[n / 2 - 1] + ran[n / 2]) / 2,
-                };
-                Some(ClassStats {
-                    name: name.to_string(),
-                    runs: n,
-                    failed: mine.iter().filter(|d| d.code != 0).count(),
-                    avg: ran.iter().sum::<Duration>() / n as u32,
-                    median,
-                    wait: mine.iter().map(|d| d.waited).sum::<Duration>() / n as u32,
-                })
-            })
-            .collect();
-        let mut by_place: HashMap<&str, Duration> = HashMap::new();
-        for d in &runs {
-            *by_place.entry(&d.place).or_default() += d.ran;
-        }
-        Stats {
-            runs: runs.len(),
-            failed: runs.iter().filter(|d| d.code != 0).count(),
-            classes,
-            waited: runs.iter().filter(|d| d.waited.as_secs() >= 1).count(),
-            longest_wait: runs.iter().map(|d| d.waited).max().unwrap_or_default(),
-            longest: runs
-                .iter()
-                .max_by_key(|d| d.ran)
-                .map(|d| (d.ran, d.class.clone(), d.place.clone())),
-            heaviest: runs
-                .iter()
-                .filter(|d| d.peak > 0)
-                .max_by_key(|d| d.peak)
-                .map(|d| (d.peak, d.place.clone())),
-            busiest: by_place
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
-                .map(|(place, time)| (place.to_string(), time)),
-        }
-    }
-}
-
-/// How busy the build and GPU slots were over the last `within` seconds, in `n` columns, oldest first: each
-/// column's job time over what `slots` slots hold in it. `spans` are the jobs' (start, end) in Unix seconds; a
-/// column above 1 had `now` or `solo` runs beside full slots.
-fn busy(
-    spans: impl Iterator<Item = (u64, u64)>,
-    now: u64,
-    within: u64,
-    n: usize,
-    slots: usize,
-) -> VecDeque<f64> {
-    let mut load = vec![0.0; n];
-    let start = now.saturating_sub(within);
-    let step = within as f64 / n.max(1) as f64;
-    for (from, to) in spans {
-        let (from, to) = (from.max(start), to.min(now));
-        if to <= from {
-            continue;
-        }
-        // Where the job starts and ends, in columns.
-        let a = (from - start) as f64 / step;
-        let b = (to - start) as f64 / step;
-        for (i, cell) in load
-            .iter_mut()
-            .enumerate()
-            .take((b.ceil() as usize).min(n))
-            .skip(a.floor() as usize)
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= FLASH)
         {
-            *cell += ((i + 1) as f64).min(b) - (i as f64).max(a);
+            self.flash = None;
+        }
+        let last = match (&typed, &self.flash) {
+            (Some(typed), _) => (bold(TEXT), typed.clone()),
+            (None, Some((text, _))) => (ink(AMBER), text.clone()),
+            (None, None) => (ink(MUTED), format!("settings  {}", config.file().display())),
+        };
+        if width_of(&last.1) <= inner {
+            f.spans(margin, f.h - 1, inner, &[last]);
         }
     }
-    load.into_iter().map(|v| v / slots.max(1) as f64).collect()
-}
 
-/// A share of runs as a percentage: `0%`, `<1%`, `41%`.
-fn percent(part: usize, of: usize) -> String {
-    let p = (part * 100) as f64 / of.max(1) as f64;
-    if part > 0 && p < 0.5 {
-        "<1%".to_string()
-    } else {
-        format!("{p:.0}%")
-    }
-}
-
-/// The stats panel's rows, most telling first so a short panel cuts the rest: the runs and failures, how busy
-/// the slots were (`load`, from `busy`), each class's runs, run time, wait and failures, then the longest run and
-/// wait, the most memory and the busiest checkout.
-fn stats_rows(stats: &Stats, load: &VecDeque<f64>, slots: usize, width: usize) -> Vec<Spans> {
-    let mut rows = Vec::new();
-    let mut l = Line::new(width);
-    if stats.runs == 0 {
-        l.push(ink(MUTED), "no runs yet");
-    } else {
-        l.push(bold(TEXT), &format!("{} runs", stats.runs));
-        l.push(ink(MUTED), "   ");
-        if stats.failed > 0 {
-            l.push(
-                ink(RED),
-                &format!(
-                    "{} failed ({})",
-                    stats.failed,
-                    percent(stats.failed, stats.runs)
-                ),
-            );
-        } else {
-            l.push(ink(GREEN), "none failed");
-        }
-    }
-    rows.push(l.done());
-    rows.push(Spans::new());
-
-    let at_once = load.iter().sum::<f64>() / load.len().max(1) as f64 * slots as f64;
-    let mut l = Line::new(width);
-    l.push(ink(MUTED), "slots in use");
-    l.right(ink(TEXT), &format!("{at_once:.1} of {slots} on average"));
-    rows.push(l.done());
-    rows.extend(graph(load, width, JOB_LEVELS));
-    let mut l = Line::new(width);
-    l.push(ink(MUTED), "24 h ago");
-    l.right(ink(MUTED), "now");
-    rows.push(l.done());
-    if stats.runs == 0 {
-        return rows;
-    }
-    rows.push(Spans::new());
-
-    // A table of the classes.
-    let median = width >= MEDIAN_FROM;
-    let mut heading = format!("{:<6}{:>5}{:>7}", "class", "runs", "avg");
-    if median {
-        heading += &format!("{:>7}", "median");
-    }
-    heading += &format!("{:>7}{:>6}", "wait", "fail");
-    let mut l = Line::new(width);
-    l.push(ink(MUTED), &heading);
-    rows.push(l.done());
-    for c in &stats.classes {
-        let mut l = Line::new(width);
-        l.push(ink(CYAN), &format!("{:<6}", clip(&c.name, 5)));
-        l.push(ink(TEXT), &format!("{:>5}", c.runs));
-        l.push(bold(TEXT), &format!("{:>7}", gate::duration(c.avg)));
-        if median {
-            l.push(ink(TEXT), &format!("{:>7}", gate::duration(c.median)));
-        }
-        let wait = if c.wait.as_secs() >= 60 { AMBER } else { MUTED };
-        l.push(ink(wait), &format!("{:>7}", gate::duration(c.wait)));
-        let fail = if c.failed > 0 { RED } else { MUTED };
-        l.push(ink(fail), &format!("{:>6}", percent(c.failed, c.runs)));
-        rows.push(l.done());
-    }
-    rows.push(Spans::new());
-
-    // The extremes.
-    let room = width.saturating_sub(12);
-    let mut facts: Vec<(&str, String)> = Vec::new();
-    if stats.waited > 0 {
-        facts.push((
-            "waited",
-            format!(
-                "{} runs, up to {}",
-                stats.waited,
-                gate::duration(stats.longest_wait)
+    /// The keys, in a box over the middle of the frame.
+    fn keys_box(&self, f: &mut Frame) {
+        let keys: &[(&str, &str)] = &[
+            (
+                "↑ ↓  j k",
+                "select a running job, a waiter or a finished run",
             ),
-        ));
-    } else {
-        facts.push(("waited", "no run waited".to_string()));
-    }
-    if let Some((ran, class, place)) = &stats.longest {
-        facts.push((
-            "longest",
-            format!("{} {class} {place}", gate::duration(*ran)),
-        ));
-    }
-    if let Some((peak, place)) = &stats.heaviest {
-        facts.push(("most memory", format!("{} {place}", gate::size(*peak))));
-    }
-    if let Some((place, time)) = &stats.busiest {
-        facts.push(("busiest", format!("{} {place}", gate::duration(*time))));
-    }
-    for (key, value) in facts {
-        let mut l = Line::new(width);
-        l.push(ink(MUTED), &format!("{key:<12}"));
-        l.push(ink(TEXT), &clip(&value, room));
-        rows.push(l.done());
-    }
-    rows
-}
-
-/// The stats on one row, for narrower terminals: the runs and failures, the waits, each class's average run time.
-fn stats_row(stats: &Stats, width: usize) -> Spans {
-    let mut l = Line::new(width);
-    l.push(ink(MUTED), "last 24 h  ");
-    if stats.runs == 0 {
-        l.push(ink(MUTED), "no runs yet");
-        return l.done();
-    }
-    l.push(ink(TEXT), &format!("{} runs", stats.runs));
-    if stats.failed > 0 {
-        l.push(ink(MUTED), " · ");
-        l.push(
-            ink(RED),
-            &format!("{} failed", percent(stats.failed, stats.runs)),
-        );
-    }
-    if stats.waited > 0 {
-        l.push(
-            ink(MUTED),
-            &format!(
-                " · {} waited, up to {}",
-                stats.waited,
-                gate::duration(stats.longest_wait)
+            (
+                "PgUp PgDn",
+                "ten at a time; Home and End, the first and the last",
             ),
-        );
+            ("Enter", "open what is selected: its facts and its output"),
+            (
+                "x",
+                "end the selected job, or take the selected waiter out of the line (it asks first)",
+            ),
+            ("Esc", "select nothing"),
+        ];
+        let opened: &[(&str, &str)] = &[
+            ("↑ ↓  PgUp PgDn", "scroll the output; Home, its first line"),
+            (
+                "f  End",
+                "follow the end again, as it does until you scroll",
+            ),
+            ("e  E", "the next and the last error or failed test"),
+            (
+                "/  n  N",
+                "search for a text, then its next and its last place",
+            ),
+            ("w", "long lines in full, or cut at the edge"),
+            ("← →", "the job or run before and after this one"),
+            (
+                "x",
+                "end this job, or take this waiter out of the line (it asks first)",
+            ),
+            ("Esc  Backspace  q", "back to the overview"),
+        ];
+        let always: &[(&str, &str)] = &[
+            (
+                "1  2  3  4  Tab",
+                "the overview, the history, the checkouts, the settings; Tab goes round",
+            ),
+            (
+                "m",
+                "give the mouse back to the terminal, to select text; again takes it back",
+            ),
+            ("?", "these keys"),
+            ("q  Ctrl+C", "close"),
+        ];
+        let mouse: &[(&str, &str)] = &[
+            (
+                "click",
+                "select what is under the mouse, open what is selected, press a key in the last rows",
+            ),
+            (
+                "wheel",
+                "scroll the recent runs or the output, or move the selection",
+            ),
+        ];
+        let shell: &[(&str, &str)] = &[
+            ("fgate peek <name>", "follow a job's output in a shell"),
+            ("fgate status", "print the slots and the line once"),
+        ];
+        let history: &[(&str, &str)] = &[
+            (
+                "↑ ↓  PgUp PgDn",
+                "select a run; Home and End, the newest and the oldest",
+            ),
+            ("Enter", "open the run: its facts and its output"),
+            ("f", "the failed runs only, or all again"),
+            (
+                "/",
+                "only the runs with a text in their checkout or command",
+            ),
+            ("Esc", "all runs again; then, select nothing"),
+        ];
+        let checkouts: &[(&str, &str)] = &[
+            ("↑ ↓", "select a checkout"),
+            ("Enter", "its runs, in the history"),
+        ];
+        let settings: &[(&str, &str)] = &[
+            ("↑ ↓", "select a setting"),
+            ("← →  - +", "one less, one more"),
+            ("Enter", "type a value; Enter again sets it, Esc leaves it"),
+            ("d", "its default"),
+            (
+                "s",
+                "save what is changed into the settings file, which keeps its comments",
+            ),
+            ("Esc", "drop what is changed; then, select nothing"),
+        ];
+        let first = match (&self.open, self.tab) {
+            (Some(_), _) => opened,
+            (None, Tab::Overview) => keys,
+            (None, Tab::History) => history,
+            (None, Tab::Checkouts) => checkouts,
+            (None, Tab::Settings) => settings,
+        };
+        let w = (f.w.saturating_sub(8)).min(96);
+        let inner = w.saturating_sub(4);
+        let mut rows = Rows::new();
+        for (i, group) in [first, always, mouse, shell].into_iter().enumerate() {
+            if i > 0 {
+                rows.push((Spans::new(), PANEL));
+            }
+            for (key, what) in group {
+                let mut l = Line::new(inner);
+                l.push(bold(TEXT), &format!("{key:<19}"));
+                l.push(ink(MUTED), what);
+                rows.push((l.done(), PANEL));
+            }
+        }
+        let h = (rows.len() + 2).min(f.h.saturating_sub(2));
+        let area = Area::new((f.w - w) / 2, (f.h - h) / 2, w, h);
+        let status = vec![(ink(MUTED), "any key closes".to_string())];
+        f.panel(area, "keys", &status, ACCENT, &rows);
     }
-    for c in &stats.classes {
-        l.push(ink(MUTED), &format!(" · {} avg ", c.name));
-        l.push(ink(TEXT), &gate::duration(c.avg));
-    }
-    l.done()
 }
 
 fn push(history: &mut VecDeque<f64>, value: f64) {
@@ -1314,786 +1148,916 @@ fn push(history: &mut VecDeque<f64>, value: f64) {
     }
 }
 
-/// Green, amber or red for a share, by its two thresholds.
-fn level(frac: f64, (warn, bad): (f64, f64)) -> Rgb {
-    if frac >= bad {
-        RED
-    } else if frac >= warn {
-        AMBER
-    } else {
-        GREEN
-    }
-}
-
-/// The last `n` samples as a one-row sparkline.
-fn sparkline(history: &VecDeque<f64>, n: usize) -> String {
-    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    history
-        .iter()
-        .skip(history.len().saturating_sub(n))
-        .map(|v| BARS[((v * 7.0).round() as usize).min(7)])
-        .collect()
-}
-
-/// The last `n` samples as a graph two rows tall (top row first), newest on the right, each column coloured by its
-/// level. Columns without a sample yet, and empty ones, show a flat baseline.
-fn graph(history: &VecDeque<f64>, n: usize, levels: (f64, f64)) -> [Spans; 2] {
-    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let mut top = Line::new(n);
-    let mut low = Line::new(n);
-    let shown: Vec<f64> = history
-        .iter()
-        .skip(history.len().saturating_sub(n))
-        .copied()
-        .collect();
-    for _ in shown.len()..n {
-        top.push(ink(TRACK), " ");
-        low.push(ink(TRACK), "▁");
-    }
-    for v in shown {
-        let eighths = (v * 16.0).round() as usize;
-        let color = if eighths == 0 {
-            TRACK
-        } else {
-            level(v, levels)
-        };
-        let lower = match eighths {
-            0 => '▁',
-            1..=8 => BARS[eighths - 1],
-            _ => '█',
-        };
-        let upper = if eighths > 8 {
-            BARS[(eighths - 9).min(7)]
-        } else {
-            ' '
-        };
-        top.push(ink(color), &upper.to_string());
-        low.push(ink(color), &lower.to_string());
-    }
-    [top.done(), low.done()]
-}
-
-/// The time `n` one-second samples cover: `34s`, `2 min`.
-fn span(n: usize) -> String {
-    if n < 120 {
-        format!("{n}s")
-    } else {
-        format!("{} min", n / 60)
-    }
-}
-
-/// At most `n` columns, with an ellipsis where it was cut.
-fn clip(text: &str, n: usize) -> String {
-    if width_of(text) <= n {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for c in text.chars() {
-        let w = cell_width(c);
-        if used + w + 1 > n {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
-    if n > 0 {
-        out.push('…');
-    }
-    out
-}
-
-/// `40s`, `12m`, `3h`, `2d`.
-fn short_age(d: Duration) -> String {
-    let s = d.as_secs();
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m", s / 60),
-        3600..86400 => format!("{}h", s / 3600),
-        _ => format!("{}d", s / 86400),
-    }
-}
-
-/// How many terminal columns a character takes: two for East Asian wide characters and most emoji, none for
-/// combining marks and joiners, one otherwise.
-fn cell_width(c: char) -> usize {
-    match c as u32 {
-        0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F => 0,
-        0x1100..=0x115F
-        | 0x2E80..=0xA4CF
-        | 0xAC00..=0xD7A3
-        | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE4F
-        | 0xFF00..=0xFF60
-        | 0xFFE0..=0xFFE6
-        | 0x1F300..=0x1FAFF
-        | 0x20000..=0x3FFFD => 2,
-        _ if c.is_control() => 0,
-        _ => 1,
-    }
-}
-
-/// How many terminal columns a text takes.
-fn width_of(text: &str) -> usize {
-    text.chars().map(cell_width).sum()
-}
-
-/// One row of a panel: pieces of text in their inks, cut at the row's width. Pieces in the same ink are joined.
-struct Line {
-    spans: Spans,
-    width: usize,
-    max: usize,
-}
-
-impl Line {
-    fn new(max: usize) -> Line {
-        Line {
-            spans: Vec::new(),
-            width: 0,
-            max,
-        }
-    }
-
-    fn push(&mut self, ink: Ink, piece: &str) {
-        let room = self.max.saturating_sub(self.width);
-        if room == 0 || piece.is_empty() {
-            return;
-        }
-        let mut cut = String::new();
-        let mut used = 0;
-        for c in piece.chars() {
-            let w = cell_width(c);
-            if used + w > room {
-                break;
-            }
-            cut.push(c);
-            used += w;
-        }
-        self.width += used;
-        match self.spans.last_mut() {
-            Some((last, text)) if *last == ink => text.push_str(&cut),
-            _ => self.spans.push((ink, cut)),
-        }
-    }
-
-    /// A piece set against the right edge.
-    fn right(&mut self, ink: Ink, piece: &str) {
-        self.right_many(&[(ink, piece)]);
-    }
-
-    fn right_many(&mut self, pieces: &[(Ink, &str)]) {
-        let len: usize = pieces.iter().map(|(_, p)| width_of(p)).sum();
-        // When the row is full, the pieces are cut at the edge instead.
-        let gap = self.max.saturating_sub(self.width + len);
-        self.push(ink(TEXT), &" ".repeat(gap));
-        for (ink, piece) in pieces {
-            self.push(*ink, piece);
-        }
-    }
-
-    /// A meter `cells` wide: a thin line filled to `frac`, each filled cell green, amber or red by where it sits,
-    /// so a fuller meter runs into the warning colours. Anything above nothing shows at least one cell.
-    fn meter(&mut self, frac: f64, cells: usize, levels: (f64, f64)) {
-        let frac = frac.clamp(0.0, 1.0);
-        let filled = if frac > 0.0 {
-            ((frac * cells as f64).round() as usize).clamp(1, cells)
-        } else {
-            0
-        };
-        for i in 0..cells {
-            let color = if i < filled {
-                level((i as f64 + 0.5) / cells as f64, levels)
-            } else {
-                TRACK
-            };
-            self.push(ink(color), "━");
-        }
-    }
-
-    fn done(self) -> Spans {
-        self.spans
-    }
-}
-
-/// A rectangle of the screen, in cells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Area {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-}
-
-impl Area {
-    fn new(x: usize, y: usize, w: usize, h: usize) -> Area {
-        Area { x, y, w, h }
-    }
-}
-
-/// The second half of a wide character, which takes the cell after it.
-const WIDE_HALF: char = '\0';
-
-/// One screen: each cell's character, ink and background.
-struct Frame {
-    w: usize,
-    h: usize,
-    cells: Vec<(char, Ink, Rgb)>,
-}
-
-impl Frame {
-    fn new(w: usize, h: usize) -> Frame {
-        Frame {
-            w,
-            h,
-            cells: vec![(' ', ink(TEXT), BASE); w * h],
-        }
-    }
-
-    /// Writes one character, keeping the cell's background unless the ink brings its own. A wide character that
-    /// doesn't fit is left out.
-    fn put(&mut self, x: usize, y: usize, c: char, ink: Ink) {
-        let w = cell_width(c);
-        if w == 0 || y >= self.h || x + w > self.w {
-            return;
-        }
-        let at = y * self.w + x;
-        // A wide character partly written over loses its other half.
-        if self.cells[at].0 == WIDE_HALF && x > 0 {
-            self.cells[at - 1].0 = ' ';
-        }
-        if x + w < self.w && self.cells[at + w].0 == WIDE_HALF {
-            self.cells[at + w].0 = ' ';
-        }
-        for i in 0..w {
-            let cell = &mut self.cells[at + i];
-            cell.0 = if i == 0 { c } else { WIDE_HALF };
-            cell.1 = ink;
-            if let Some(bg) = ink.bg {
-                cell.2 = bg;
-            }
-        }
-    }
-
-    /// Writes a row of spans from `x`, at most `max` columns.
-    fn spans(&mut self, x: usize, y: usize, max: usize, spans: &[(Ink, String)]) {
-        let mut col = x;
-        for (ink, text) in spans {
-            for c in text.chars() {
-                let w = cell_width(c);
-                if col + w > x + max {
-                    return;
-                }
-                self.put(col, y, c, *ink);
-                col += w;
-            }
-        }
-    }
-
-    /// Paints an area's background, emptying it.
-    fn fill(&mut self, a: Area, bg: Rgb) {
-        for y in a.y..(a.y + a.h).min(self.h) {
-            for x in a.x..(a.x + a.w).min(self.w) {
-                self.cells[y * self.w + x] = (' ', ink(TEXT), bg);
-            }
-        }
-    }
-
-    /// A panel: a rounded border in a dimmed `accent`, the title set into its top edge on the left and a status on
-    /// the right, then the rows inside, each on its own background, as many as fit.
-    fn panel(
-        &mut self,
-        a: Area,
-        title: &str,
-        status: &[(Ink, String)],
-        accent: Rgb,
-        rows: &[(Spans, Rgb)],
-    ) {
-        if a.w < 8 || a.h < 2 {
-            return;
-        }
-        self.fill(a, PANEL);
-        let border = ink(blend(accent, PANEL, 0.45));
-        let rule = "─".repeat(a.w - 2);
-        self.spans(a.x, a.y, a.w, &[(border, format!("╭{rule}╮"))]);
-        self.spans(a.x, a.y + a.h - 1, a.w, &[(border, format!("╰{rule}╯"))]);
-        for y in a.y + 1..a.y + a.h - 1 {
-            self.put(a.x, y, '│', border);
-            self.put(a.x + a.w - 1, y, '│', border);
-        }
-        let title = format!(" {title} ");
-        let title_w = width_of(&title);
-        self.spans(a.x + 2, a.y, a.w - 4, &[(bold(accent), title)]);
-        let status_w: usize = status.iter().map(|(_, s)| width_of(s)).sum();
-        if status_w > 0 && title_w + status_w + 7 <= a.w {
-            let x = a.x + a.w - 3 - status_w - 1;
-            self.put(x, a.y, ' ', border);
-            self.spans(x + 1, a.y, status_w, status);
-            self.put(x + 1 + status_w, a.y, ' ', border);
-        }
-        for (i, (spans, bg)) in rows.iter().take(a.h - 2).enumerate() {
-            let y = a.y + 1 + i;
-            self.fill(Area::new(a.x + 1, y, a.w - 2, 1), *bg);
-            self.spans(a.x + 2, y, a.w - 4, spans);
-        }
-    }
-
-    /// The frame as terminal output: each row placed by the cursor, colours set only where they change. The last
-    /// column is filled by erasing to the end of the row in the background colour, so no terminal wraps or
-    /// scrolls.
-    fn render(&self) -> String {
-        let mut out = String::new();
-        for y in 0..self.h {
-            out += &format!("\x1b[{};1H", y + 1);
-            let mut last: Option<(Rgb, bool, Rgb)> = None;
-            for x in 0..self.w.saturating_sub(1) {
-                let (c, ink, bg) = self.cells[y * self.w + x];
-                if c == WIDE_HALF {
-                    continue;
-                }
-                if last != Some((ink.fg, ink.bold, bg)) {
-                    let (r, g, b) = ink.fg;
-                    let (br, bgr, bb) = bg;
-                    let weight = if ink.bold { ";1" } else { "" };
-                    out += &format!("\x1b[0;38;2;{r};{g};{b};48;2;{br};{bgr};{bb}{weight}m");
-                    last = Some((ink.fg, ink.bold, bg));
-                }
-                out.push(c);
-            }
-            let (br, bgr, bb) = self.cells[y * self.w + self.w - 1].2;
-            out += &format!("\x1b[0;48;2;{br};{bgr};{bb}m\x1b[K");
-        }
-        out + "\x1b[0m"
-    }
-
-    /// The text of one row, as it shows (for tests).
-    #[cfg(test)]
-    fn row(&self, y: usize) -> String {
-        self.cells[y * self.w..(y + 1) * self.w]
-            .iter()
-            .filter(|c| c.0 != WIDE_HALF)
-            .map(|c| c.0)
-            .collect()
-    }
-}
-
-/// `a` mixed with `b`: `share` of `a`.
-fn blend(a: Rgb, b: Rgb, share: f64) -> Rgb {
-    let mix = |x: u8, y: u8| (x as f64 * share + y as f64 * (1.0 - share)).round() as u8;
-    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A row as it shows: its text without inks.
-    fn shown(spans: &Spans) -> String {
-        spans.iter().map(|(_, s)| s.as_str()).collect()
-    }
-
-    fn done(code: i32, waited: u64, command: &str) -> Done {
-        Done {
-            ended: 1_000,
-            class: "build".into(),
-            place: "spaceport-stage7".into(),
-            command: command.into(),
-            ran: Duration::from_secs(68),
-            waited: Duration::from_secs(waited),
-            peak: 11 << 30,
-            code,
+    fn entry(pid: u32, place: &str) -> Entry {
+        Entry {
+            since: gate::now() - 30,
+            pid,
+            place: place.into(),
+            command: "cargo test --workspace".into(),
+            usage: None,
+            needs: None,
         }
     }
 
-    const LONG: &str = "python -I C:/Users/alexander/.claude/jobs/2233184a/tmp/shots.py C:/Users/alexander/.claude/jobs/2233184a/out";
-
-    /// The column a text starts at in a row, in characters.
-    fn at(row: &str, what: &str) -> usize {
-        row[..row.find(what).unwrap_or_else(|| panic!("{what} in {row}"))]
-            .chars()
-            .count()
-    }
-
-    #[test]
-    fn recent_rows_sit_under_their_headings_and_fit() {
-        let runs = [done(101, 0, LONG), done(0, 0, LONG), done(0, 156, LONG)];
-        for width in [76, 106, 206] {
-            let cols = RecentColumns::fit(&runs, width);
-            let heading = shown(&recent_heading(&cols, width));
-            let rows: Vec<String> = runs
-                .iter()
-                .map(|d| shown(&recent_row(d, 1_032, &cols, width)))
-                .collect();
-            for row in rows.iter().chain([&heading]) {
-                assert!(width_of(row) <= width, "{width}: {row}");
-                assert!(!row.contains("ago"), "{row}");
-            }
-            for row in &rows {
-                assert_eq!(at(row, "python"), at(&heading, "COMMAND"), "{row}");
-                assert_eq!(at(row, "spaceport"), at(&heading, "CHECKOUT"), "{row}");
-            }
-            assert_eq!(at(&rows[0], "exit 101"), at(&heading, "RESULT"));
-            assert_eq!(at(&rows[2], "waited 2m36s"), at(&heading, "RESULT"));
-        }
-        let wide = RecentColumns::fit(&runs, 206);
-        assert_eq!(
-            wide,
-            RecentColumns {
-                class: true,
-                peak: true,
-                place: 16,
-                note: 12
-            }
-        );
-        let row = shown(&recent_row(&runs[1], 1_032, &wide, 206));
-        assert!(
-            row.starts_with(" 32s ✓ build spaceport-stage7  1m08s  11.0 GB  "),
-            "{row}"
-        );
-        assert!(row.ends_with(LONG), "{row}");
-        // Narrow: the class goes first, then the peak.
-        let narrow = RecentColumns::fit(&runs, 76);
-        assert!(!narrow.class && !narrow.peak, "{narrow:?}");
-        let middle = RecentColumns::fit(&runs, 100);
-        assert!(!middle.class && middle.peak, "{middle:?}");
-    }
-
-    fn run(
-        ended: u64,
-        class: &str,
-        place: &str,
-        ran: u64,
-        waited: u64,
-        peak: u64,
-        code: i32,
-    ) -> Done {
+    fn done(ended: u64, code: i32) -> Done {
         Done {
             ended,
-            class: class.into(),
-            place: place.into(),
-            command: "cargo build".into(),
-            ran: Duration::from_secs(ran),
-            waited: Duration::from_secs(waited),
-            peak,
+            class: "build".into(),
+            place: "hub".into(),
+            command: format!("cargo build #{ended}"),
+            ran: Duration::from_secs(68),
+            waited: Duration::ZERO,
+            peak: 1 << 30,
             code,
+            summary: Default::default(),
         }
     }
 
-    fn sample() -> Vec<Done> {
-        vec![
-            run(5_000, "gpu", "hub", 30, 0, 6 << 30, 0),
-            run(4_900, "build", "hub", 600, 90, 9 << 30, 101),
-            run(4_800, "build", "fgate", 20, 0, 300 << 20, 0),
-            run(4_700, "build", "fgate", 40, 30, 400 << 20, 0),
-            run(4_600, "now", "fgate", 2, 0, 0, 0),
-            // Before the window.
-            run(100, "build", "old", 9_000, 900, 30 << 30, 1),
-        ]
-    }
-
-    #[test]
-    fn stats_sum_up_the_runs_in_the_window() {
-        let s = Stats::of(&sample(), 1_000);
-        assert_eq!((s.runs, s.failed, s.waited), (5, 1, 2));
-        assert_eq!(s.longest_wait, Duration::from_secs(90));
-        assert_eq!(
-            s.longest,
-            Some((Duration::from_secs(600), "build".into(), "hub".into()))
-        );
-        assert_eq!(s.heaviest, Some((9 << 30, "hub".into())));
-        assert_eq!(s.busiest, Some(("hub".into(), Duration::from_secs(630))));
-        let names: Vec<&str> = s.classes.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["build", "gpu", "now"]);
-        let build = &s.classes[0];
-        assert_eq!((build.runs, build.failed), (3, 1));
-        assert_eq!(build.avg, Duration::from_secs(220));
-        assert_eq!(build.median, Duration::from_secs(40));
-        assert_eq!(build.wait, Duration::from_secs(40));
-        // An even count's median is the middle two's average.
-        let two = [
-            run(10, "solo", "x", 10, 0, 0, 0),
-            run(9, "solo", "x", 30, 0, 0, 0),
-        ];
-        assert_eq!(
-            Stats::of(&two, 0).classes[0].median,
-            Duration::from_secs(20)
-        );
-        assert_eq!(Stats::of(&[], 0), Stats::default());
-    }
-
-    #[test]
-    fn busy_spreads_each_job_over_the_columns_it_ran_in() {
-        // Four columns of 100 s; two slots.
-        let load = busy(
-            [(50, 150), (100, 400), (350, 500)].into_iter(),
-            400,
-            400,
-            4,
-            2,
-        );
-        assert_eq!(Vec::from(load), [0.25, 0.75, 0.5, 0.75]);
-        // Jobs outside the window count only for their part in it.
-        let load = busy([(0, 1_000)].into_iter(), 1_000, 400, 2, 1);
-        assert_eq!(Vec::from(load), [1.0, 1.0]);
-    }
-
-    #[test]
-    fn stats_rows_fit_and_cut_the_median_when_narrow() {
-        let s = Stats::of(&sample(), 1_000);
-        let load: VecDeque<f64> = vec![0.5; 50].into();
-        for width in [34, 38, 50] {
-            let rows: Vec<String> = stats_rows(&s, &load, 7, width).iter().map(shown).collect();
-            for row in &rows {
-                assert!(width_of(row) <= width, "{width}: {row}");
-            }
-            assert_eq!(rows[0], "5 runs   1 failed (20%)");
-            assert!(rows[2].ends_with("3.5 of 7 on average"), "{}", rows[2]);
-            let heading = rows.iter().find(|r| r.starts_with("class")).unwrap();
-            assert_eq!(
-                heading.contains("median"),
-                width >= MEDIAN_FROM,
-                "{heading}"
-            );
-            let build = rows.iter().find(|r| r.starts_with("build")).unwrap();
-            assert_eq!(at(build, "33%"), at(heading, "fail") + 1, "{build}");
-            assert!(rows.iter().any(|r| r == "waited      2 runs, up to 1m30s"));
-            assert!(rows.iter().any(|r| r == "most memory 9.0 GB hub"));
-            assert!(rows.iter().any(|r| r == "busiest     10m30s hub"));
-        }
-        let none = stats_rows(&Stats::default(), &load, 7, 34);
-        assert_eq!(shown(&none[0]), "no runs yet");
-        assert_eq!(none.len(), 6);
-        let row = shown(&stats_row(&s, 200));
-        assert_eq!(
-            row,
-            "last 24 h  5 runs · 20% failed · 2 waited, up to 1m30s · build avg 3m40s · gpu avg 30s · now avg 2s"
-        );
-    }
-
-    #[test]
-    fn the_sidebar_grows_with_the_terminal_up_to_a_limit() {
-        assert_eq!(sidebar_width(WIDE), SIDEBAR);
-        assert_eq!(sidebar_width(WIDE + 40), SIDEBAR + 10);
-        assert_eq!(sidebar_width(400), SIDEBAR_MAX);
-    }
-
-    #[test]
-    fn the_result_column_goes_when_no_run_has_one() {
-        let runs = [done(0, 0, "cargo build")];
-        let cols = RecentColumns::fit(&runs, 206);
-        assert_eq!(cols.note, 0);
-        assert!(!shown(&recent_heading(&cols, 206)).contains("RESULT"));
-    }
-
-    #[test]
-    fn the_summary_shows_failures_only_when_there_are_some() {
-        let text = |s: Spans| shown(&s);
-        assert_eq!(
-            text(summary(3, 0, 34 << 30, false, 0)),
-            " 3 running   0 waiting   34.0 GB free  "
-        );
-        let busy = summary(2, 1, 3 << 30, true, 2);
-        assert!(text(busy.clone()).contains(" 2 failed in 10 min "));
-        // Waiting and low memory are tinted; nothing waiting is a plain chip.
-        assert_eq!(busy[2].0.fg, AMBER);
-        assert_eq!(busy[4].0.fg, RED);
-        assert_eq!(summary(0, 0, 0, false, 0)[2].0, chip(None));
-    }
-
-    #[test]
-    fn meters_fill_from_green_into_the_warning_colours() {
-        let mut l = Line::new(10);
-        l.meter(0.95, 10, MEMORY_LEVELS);
-        let spans = l.done();
-        assert_eq!(
-            spans
-                .iter()
-                .map(|(i, s)| (i.fg, s.chars().count()))
-                .collect::<Vec<_>>(),
-            [(GREEN, 7), (AMBER, 2), (RED, 1)]
-        );
-        let mut l = Line::new(10);
-        l.meter(0.001, 10, MEMORY_LEVELS);
-        let spans = l.done();
-        assert_eq!((spans[0].0.fg, spans[0].1.chars().count()), (GREEN, 1));
-        assert_eq!((spans[1].0.fg, spans[1].1.chars().count()), (TRACK, 9));
-    }
-
-    #[test]
-    fn graphs_are_two_rows_tall_with_the_newest_on_the_right() {
-        let history: VecDeque<f64> = [0.0, 0.5, 1.0].into();
-        let [top, low] = graph(&history, 4, MEMORY_LEVELS);
-        assert_eq!(shown(&top), "   █");
-        assert_eq!(shown(&low), "▁▁██");
-        assert_eq!(low.last().unwrap().0.fg, RED);
-        assert_eq!(span(34), "34s");
-        assert_eq!(span(150), "2 min");
-    }
-
-    #[test]
-    fn holder_rows_keep_the_figures_together_and_show_the_newest_lines() {
-        let e = Entry {
-            since: gate::now() - 61,
-            pid: 1,
-            place: "geothermal".into(),
-            command: LONG.into(),
-            usage: Some(crate::sys::Usage {
-                memory: 401 << 20,
-                peak: 2 << 30,
-                cpu: 0,
-                processes: 9,
-            }),
+    /// Two builds running, one waiting, forty finished runs.
+    fn busy() -> (View, Snapshot) {
+        let config = Config::defaults(std::env::temp_dir().join("fgate-watch-test"));
+        let snap = Snapshot {
+            slots: vec![
+                (
+                    Class::Build,
+                    vec![
+                        Some(entry(11, "geothermal")),
+                        None,
+                        Some(entry(12, "smelter")),
+                    ],
+                ),
+                (Class::Gpu, vec![None]),
+                (Class::Now, vec![None]),
+                (Class::Solo, vec![None]),
+            ],
+            outputs: vec![vec![None, None, None], vec![None], vec![None], vec![None]],
+            waiting: vec![(Class::Build, entry(13, "spaceport"))],
+            total: 64 << 30,
+            free: 30 << 30,
+            low: false,
+            held: false,
+            handed_back: false,
+            config,
         };
-        for width in [76, 106, 206] {
-            let rows: Vec<String> = holder_rows(
-                &e,
-                0,
-                0,
-                16 << 30,
-                Some(0.11),
-                &["Compiling bevy_render v0.15.1", " Finished", "  Running x"],
-                width,
-            )
-            .iter()
-            .map(shown)
-            .collect();
-            assert_eq!(rows.len(), JOB_ROWS + 3);
-            for row in &rows {
-                assert!(width_of(row) <= width, "{width}: {row}");
-            }
-            // The time stays next to the name, not at the far edge.
-            assert!(
-                rows[0].contains("geothermal           1m01s"),
-                "{}",
-                rows[0]
-            );
-            assert_eq!(rows[3], "  › Compiling bevy_render v0.15.1");
-            assert_eq!(rows[4], "     Finished");
-            assert_eq!(rows[5], "      Running x");
-        }
-        let wide = holder_rows(&e, 0, 0, 16 << 30, None, &[], 206);
-        assert_eq!(wide.len(), JOB_ROWS);
-        assert_eq!(shown(&wide[1]), format!("  {LONG}"));
+        let mut view = View {
+            interactive: true,
+            mouse: true,
+            ..View::default()
+        };
+        view.set_history(
+            (0..40)
+                .map(|i| done(5_000 - i, (i % 7 == 3) as i32))
+                .collect(),
+        );
+        (view, snap)
     }
 
-    #[test]
-    fn jobs_show_fewer_lines_when_the_terminal_is_short() {
-        assert_eq!(lines_each(3, &[3, 3], 6), 3);
-        assert_eq!(lines_each(3, &[3, 3], 5), 2);
-        // A job with less to show leaves its room to the others.
-        assert_eq!(lines_each(3, &[3, 1], 4), 3);
-        // Never fewer than one, unless none are wanted.
-        assert_eq!(lines_each(3, &[3, 3], 0), 1);
-        assert_eq!(lines_each(0, &[0, 0], 9), 0);
-        assert_eq!(lines_each(usize::MAX, &[200], 50), 50);
-    }
-
-    #[test]
-    fn free_slots_share_one_row() {
-        let holders = [None, Some(entry("x", 5)), None];
-        assert_eq!(shown(&free_row(&holders, 40).unwrap()), "○ 0  ○ 2  free");
-        assert!(free_row(&[Some(entry("x", 5))], 40).is_none());
-    }
-
-    fn entry(place: &str, age: u64) -> Entry {
-        Entry {
-            since: gate::now() - age,
-            pid: 1,
-            place: place.into(),
-            command: LONG.into(),
-            usage: None,
+    fn press(view: &mut View, snap: &Snapshot, keys: &[Key]) {
+        for key in keys {
+            view.draw(snap, 0, 150, 40);
+            view.handle(Event::Key(*key), snap);
         }
     }
 
+    /// The row of the frame with `what` in it.
+    fn row_with(f: &Frame, what: &str) -> usize {
+        (0..f.h)
+            .find(|&y| f.row(y).contains(what))
+            .unwrap_or_else(|| panic!("no row shows {what}:\n{}", f.text()))
+    }
+
     #[test]
-    fn waiting_rows_fit() {
-        let e = entry("a-checkout-with-a-very-long-name", 95);
-        for width in [36, 76, 206] {
-            let row = shown(&waiting_row(0, Class::Build, &e, width));
-            assert!(width_of(&row) <= width, "{width}: {row}");
+    fn the_arrows_go_through_the_jobs_the_waiters_and_the_runs() {
+        let (mut view, snap) = busy();
+        assert_eq!(view.selected, None);
+        press(&mut view, &snap, &[Key::Down]);
+        let first = Target::Job {
+            class: Class::Build,
+            slot: 0,
+            pid: 11,
+        };
+        assert_eq!(view.selected, Some(first.clone()));
+        press(&mut view, &snap, &[Key::Down, Key::Char('j')]);
+        assert_eq!(view.selected, Some(Target::waiter(&snap.waiting[0].1)));
+        press(&mut view, &snap, &[Key::Down]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[0])));
+        press(
+            &mut view,
+            &snap,
+            &[Key::Up, Key::Up, Key::Up, Key::Char('k')],
+        );
+        assert_eq!(view.selected, Some(first));
+        press(&mut view, &snap, &[Key::End]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[39])));
+        press(&mut view, &snap, &[Key::Home, Key::Esc]);
+        assert_eq!(view.selected, None);
+    }
+
+    #[test]
+    fn the_selected_job_is_marked_and_a_click_selects() {
+        let (mut view, snap) = busy();
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, "smelter");
+        assert!(!f.row(y).contains('▌'));
+        view.handle(Event::Click { x: 10, y }, &snap);
+        assert_eq!(
+            view.selected,
+            Some(Target::Job {
+                class: Class::Build,
+                slot: 2,
+                pid: 12
+            })
+        );
+        let f = view.draw(&snap, 0, 150, 40);
+        // The bar runs down the job's rows, on their own background.
+        for y in y..y + 3 {
+            assert!(f.row(y).contains("│▌"), "{}", f.row(y));
+            assert_eq!(f.cells[y * 150 + 10].2, SELECT);
         }
-        let row = shown(&waiting_row(0, Class::Build, &e, 206));
+        assert!(!f.row(row_with(&f, "geothermal")).contains('▌'));
+        // The waiter, in the sidebar's line, and a run.
+        let y = row_with(&f, "spaceport");
+        view.handle(Event::Click { x: 120, y }, &snap);
+        assert_eq!(view.selected, Some(Target::waiter(&snap.waiting[0].1)));
+        let y = row_with(&f, "cargo build #4998");
+        view.handle(Event::Click { x: 30, y }, &snap);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[2])));
+        // A click on nothing leaves it.
+        view.handle(Event::Click { x: 0, y: 0 }, &snap);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[2])));
+    }
+
+    #[test]
+    fn the_recent_runs_scroll_to_the_selection_and_by_the_wheel() {
+        let (mut view, snap) = busy();
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.text().contains("cargo build #5000"));
+        assert!(!f.text().contains("cargo build #4961"));
+        press(&mut view, &snap, &[Key::End]);
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.row(row_with(&f, "cargo build #4961")).contains('▌'));
+        assert!(!f.text().contains("cargo build #5000"));
+        assert!(f.text().contains(" of 40 "), "{}", f.text());
+        // The wheel over the runs scrolls them and leaves the selection; elsewhere it moves the selection.
+        let y = row_with(&f, "cargo build #4961");
+        for _ in 0..20 {
+            view.handle(Event::Wheel { x: 30, y, up: true }, &snap);
+        }
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.text().contains("cargo build #5000"));
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[39])));
+        view.handle(
+            Event::Wheel {
+                x: 30,
+                y: 5,
+                up: true,
+            },
+            &snap,
+        );
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[38])));
+    }
+
+    #[test]
+    fn a_selection_that_is_gone_is_dropped() {
+        let (mut view, mut snap) = busy();
+        press(&mut view, &snap, &[Key::Down]);
+        snap.slots[0].1[0] = None;
+        view.draw(&snap, 0, 150, 40);
+        assert_eq!(view.selected, None);
+    }
+
+    #[test]
+    fn the_keys_show_in_the_last_rows_and_can_be_clicked() {
+        let (mut view, snap) = busy();
+        let f = view.draw(&snap, 0, 150, 40);
+        let last = f.row(38);
         assert!(
-            row.starts_with(" 1 build a-checkout-with-a-…    1m35s  python"),
+            last.contains(" ↑↓  select") && last.contains(" ?  keys"),
+            "{last}"
+        );
+        assert!(last.ends_with(&format!("fgate {}  ", env!("CARGO_PKG_VERSION"))));
+        let x = last.chars().take_while(|c| *c != '?').count();
+        view.handle(Event::Click { x, y: 38 }, &snap);
+        assert!(view.help);
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.text().contains("╭─ keys "), "{}", f.text());
+        // Any key puts them away, and does nothing else.
+        press(&mut view, &snap, &[Key::Down]);
+        assert!(!view.help && view.selected.is_none());
+        press(&mut view, &snap, &[Key::Char('m')]);
+        assert!(!view.mouse);
+        assert!(
+            view.draw(&snap, 0, 150, 40)
+                .row(39)
+                .contains("the terminal's again")
+        );
+        press(&mut view, &snap, &[Key::Char('q')]);
+        assert!(view.quit);
+        // Without a terminal to press keys on, the commands show instead.
+        view.interactive = false;
+        assert!(
+            view.draw(&snap, 0, 150, 40)
+                .row(38)
+                .contains("fgate peek <name>")
+        );
+    }
+
+    #[test]
+    fn frames_take_keys_and_clicks_by_name() {
+        assert_eq!(event_named("down"), Some(Event::Key(Key::Down)));
+        assert_eq!(
+            event_named("click:12,5"),
+            Some(Event::Click { x: 12, y: 5 })
+        );
+        assert_eq!(
+            event_named("wheel:1,2,down"),
+            Some(Event::Wheel {
+                x: 1,
+                y: 2,
+                up: false
+            })
+        );
+        assert_eq!(event_named("click:12"), None);
+    }
+
+    /// A folder of its own for a test that puts kept output on disk.
+    fn in_dir(snap: &mut Snapshot, name: &str) {
+        let dir = std::env::temp_dir().join(format!("fgate-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        snap.config.dir = dir;
+    }
+
+    /// A hundred lines of output, with a warning, an error, a failed test and a long line among them.
+    fn output_lines() -> Vec<String> {
+        let mut lines: Vec<String> = (0..100).map(|i| format!("line {i}")).collect();
+        lines[10] = "warning: unused variable: `x`".into();
+        lines[30] = "error[E0308]: mismatched types".into();
+        lines[60] = "test terrain::heights ... FAILED".into();
+        lines[95] = format!("long {}", "y".repeat(300));
+        lines
+    }
+
+    fn shows(view: &mut View, snap: &Snapshot) -> String {
+        view.draw(snap, 0, 150, 40).text()
+    }
+
+    #[test]
+    fn enter_opens_a_job_with_its_whole_output_to_scroll_and_search() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "job");
+        output::keep_whole(&snap.config, Class::Build, 0, 11, &output_lines());
+        press(&mut view, &snap, &[Key::Down, Key::Enter]);
+        assert!(view.open.is_some());
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("geothermal · build slot 0"), "{text}");
+        assert!(text.contains("cargo test --workspace"));
+        assert!(text.contains("output · 100 lines · following the end"));
+        // The end is on show, 28 rows of it.
+        assert!(text.contains(" 100  line 99") && text.contains("  73  line 72"));
+        assert!(!text.contains("line 71"));
+
+        // The next error from the end is the first one, from the top; then the failed test, and around again.
+        press(&mut view, &snap, &[Key::Char('e')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.text().contains("past the end: on from the top"));
+        let y = row_with(&f, "  31 ▸error[E0308]: mismatched types");
+        // The error is red, and so is its place in the map of the whole at the right edge.
+        assert_eq!(f.cells[y * 150 + 12].1.fg, RED);
+        assert_eq!(f.cells[y * 150 + 145].0, '▐');
+        let marked = (0..40)
+            .filter(|y| f.cells[y * 150 + 145].1.fg == RED)
+            .count();
+        assert_eq!(marked, 2, "{}", f.text());
+        press(&mut view, &snap, &[Key::Char('e')]);
+        assert!(shows(&mut view, &snap).contains("  61 ▸test terrain::heights ... FAILED"));
+        press(&mut view, &snap, &[Key::Char('e')]);
+        assert!(shows(&mut view, &snap).contains("  31 ▸error[E0308]"));
+        press(&mut view, &snap, &[Key::Char('E')]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("  61 ▸test") && text.contains("past the top: on from the end"));
+        press(&mut view, &snap, &[Key::Char('E')]);
+        assert!(shows(&mut view, &snap).contains("  31 ▸error[E0308]"));
+        // From the top, scrolled there by hand, it is the next one down.
+        press(&mut view, &snap, &[Key::Home]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("   1  line 0") && text.contains("output · 100 lines · 1–28"));
+        press(&mut view, &snap, &[Key::Char('e')]);
+        assert!(shows(&mut view, &snap).contains("  31 ▸error[E0308]"));
+
+        // A search: what is typed is the search's, also a q; capitals count for nothing.
+        let typed: Vec<Key> = "/LINE 4q".chars().map(Key::Char).collect();
+        press(&mut view, &snap, &typed);
+        assert!(shows(&mut view, &snap).contains("search: LINE 4q▏"));
+        assert!(!view.quit);
+        press(&mut view, &snap, &[Key::Backspace, Key::Enter]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("  41 ▸line 40"), "{text}");
+        assert!(text.contains("searching \"line 4\""));
+        press(&mut view, &snap, &[Key::Char('n')]);
+        assert!(shows(&mut view, &snap).contains("  42 ▸line 41"));
+        press(&mut view, &snap, &[Key::Char('N'), Key::Char('N')]);
+        assert!(shows(&mut view, &snap).contains("   5 ▸line 4"));
+        press(&mut view, &snap, &[Key::Char('N')]);
+        assert!(shows(&mut view, &snap).contains("  50 ▸line 49"));
+        let typed: Vec<Key> = "/zzz".chars().map(Key::Char).collect();
+        press(&mut view, &snap, &typed);
+        press(&mut view, &snap, &[Key::Enter]);
+        assert!(shows(&mut view, &snap).contains("this output has no line with \"zzz\" in it"));
+
+        // The end again, and long lines in full.
+        press(&mut view, &snap, &[Key::End]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("following the end"));
+        assert_eq!(text.lines().filter(|l| l.contains("yyyy")).count(), 1);
+        press(&mut view, &snap, &[Key::Char('w')]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("· wrapped"));
+        assert_eq!(text.lines().filter(|l| l.contains("yyyy")).count(), 3);
+        assert!(text.contains(" 100  line 99"));
+
+        // The wheel scrolls it; f follows the end again.
+        view.handle(
+            Event::Wheel {
+                x: 20,
+                y: 20,
+                up: true,
+            },
+            &snap,
+        );
+        assert!(!shows(&mut view, &snap).contains("following the end"));
+        press(&mut view, &snap, &[Key::Char('f')]);
+        assert!(shows(&mut view, &snap).contains("following the end"));
+
+        // Back, with the job still selected; a click on it opens it again.
+        press(&mut view, &snap, &[Key::Esc]);
+        assert!(view.open.is_none());
+        let job = Target::Job {
+            class: Class::Build,
+            slot: 0,
+            pid: 11,
+        };
+        assert_eq!(view.selected, Some(job));
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, "geothermal");
+        view.handle(Event::Click { x: 10, y }, &snap);
+        assert!(view.open.is_some());
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
+    }
+
+    #[test]
+    fn output_that_comes_is_followed_and_a_job_that_ends_goes_on_as_its_run() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "ends");
+        let mut lines = output_lines();
+        output::keep_whole(&snap.config, Class::Build, 0, 11, &lines[..50]);
+        snap.outputs[0][0] = Some(output::Kept {
+            pid: 11,
+            total: 50,
+            lines: lines[40..50].to_vec(),
+            current: vec!["Building [=====>   ] 12/80".into()],
+            ..Default::default()
+        });
+        press(&mut view, &snap, &[Key::Down, Key::Enter]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("output · 50 lines · following the end"));
+        // A line still in progress comes after the last complete one, without a number.
+        assert!(text.contains("   …  Building [=====>   ] 12/80"), "{text}");
+
+        // More comes: read on, and the end stays on show.
+        output::keep_whole(&snap.config, Class::Build, 0, 11, &lines[..80]);
+        snap.outputs[0][0].as_mut().unwrap().current.clear();
+        view.open.as_mut().unwrap().refresh(&snap);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("output · 80 lines · following the end"));
+        assert!(text.contains("  80  line 79") && !text.contains("Building ["));
+
+        // It ends: the run it left is on show, with all its output and how it ended.
+        lines.push("test result: FAILED. 99 passed; 1 failed".into());
+        let since = snap.slots[0].1[0].as_ref().unwrap().since;
+        let run = Done {
+            ended: since + 30,
+            class: "build".into(),
+            place: "geothermal".into(),
+            command: "cargo test --workspace".into(),
+            ran: Duration::from_secs(30),
+            waited: Duration::from_secs(4),
+            peak: 3 << 30,
+            code: 101,
+            summary: Default::default(),
+        };
+        output::keep_run(&snap.config, &run, 11, &lines, true);
+        snap.slots[0].1[0] = None;
+        snap.outputs[0][0] = None;
+        view.open.as_mut().unwrap().refresh(&snap);
+        // Until the history has it, what was known of it stays.
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("geothermal") && text.contains("cargo test --workspace"));
+        assert!(text.contains("output · 101 lines"), "{text}");
+        assert!(text.contains(" 101  test result: FAILED. 99 passed; 1 failed"));
+        let mut history = vec![run];
+        history.append(&mut view.history);
+        view.set_history(history);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("geothermal · build"));
+        assert!(text.contains("✗ exit 101"), "{text}");
+        assert!(
+            text.contains("ran 30s · waited 4s · peak memory 3.0 GB · exit 101"),
+            "{text}"
+        );
+        // Closed, the run is what is selected.
+        press(&mut view, &snap, &[Key::Esc]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[0])));
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
+    }
+
+    #[test]
+    fn a_run_or_a_job_without_its_whole_output_shows_the_last_lines_kept() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "last");
+        // A job of an older fgate, which keeps the last lines only.
+        snap.outputs[0][2] = Some(output::Kept {
+            pid: 12,
+            total: 250,
+            lines: vec!["line 247".into(), "line 248".into(), "line 249".into()],
+            current: Vec::new(),
+            ..Default::default()
+        });
+        press(&mut view, &snap, &[Key::Down, Key::Down, Key::Enter]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("smelter · build slot 2"));
+        assert!(
+            text.contains("output · the last 3 of 250 lines · following the end"),
+            "{text}"
+        );
+        assert!(text.contains(" 248  line 247") && text.contains(" 250  line 249"));
+
+        // → goes on to the waiter, which has no output yet, then to the newest run, whose output is not kept.
+        press(&mut view, &snap, &[Key::Right]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("spaceport · build line"), "{text}");
+        assert!(text.contains("#1 in the build line · waiting for 3"));
+        assert!(text.contains("it has not started yet"));
+        press(&mut view, &snap, &[Key::Right]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("cargo build #5000") && text.contains("✓ ended"));
+        assert!(text.contains("its output is not kept"));
+
+        // A run with its last lines kept, by an fgate that kept no more.
+        let lines: Vec<String> = (0..70).map(|i| format!("out {i}")).collect();
+        output::keep_run(&snap.config, &view.history[1], 9, &lines, false);
+        press(&mut view, &snap, &[Key::Right]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("cargo build #4999"));
+        assert!(
+            text.contains("output · the last 40 of 70 lines · 42–70"),
+            "{text}"
+        );
+        assert!(text.contains("  70  out 69") && text.contains("  42  out 41"));
+        // ← back to the newest run; at the first job, ← changes nothing.
+        press(&mut view, &snap, &[Key::Left]);
+        assert!(shows(&mut view, &snap).contains("cargo build #5000"));
+        press(&mut view, &snap, &[Key::Left, Key::Left, Key::Left]);
+        assert!(shows(&mut view, &snap).contains("geothermal · build slot 0"));
+        press(&mut view, &snap, &[Key::Home, Key::Left]);
+        assert!(shows(&mut view, &snap).contains("geothermal · build slot 0"));
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
+    }
+
+    #[test]
+    fn a_waiter_on_show_becomes_its_job_when_its_turn_comes() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "turn");
+        snap.waiting[0].1.needs = Some("C:\\code\\spaceport\\target\\debug".into());
+        press(
+            &mut view,
+            &snap,
+            &[Key::Down, Key::Down, Key::Down, Key::Enter],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("spaceport · build line") && text.contains("waiting 3"));
+        assert!(text.contains("one build at a time"), "{text}");
+
+        let (_, waiter) = snap.waiting.remove(0);
+        snap.slots[0].1[1] = Some(waiter);
+        view.open.as_mut().unwrap().refresh(&snap);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("spaceport · build slot 1") && text.contains("running"),
+            "{text}"
+        );
+        // And when that is over without a run kept, it says so and stays.
+        snap.slots[0].1[1] = None;
+        view.open.as_mut().unwrap().refresh(&snap);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("spaceport · build slot 1") && text.contains("ended"),
+            "{text}"
+        );
+    }
+
+    /// Runs of three checkouts in the last hours, newest first; every fourth of `hub` failed.
+    fn day(now: u64) -> Vec<Done> {
+        (0..30)
+            .map(|i| Done {
+                ended: now - 60 * (i + 1),
+                class: "build".into(),
+                place: ["hub", "geothermal", "Smelter"][i as usize % 3].into(),
+                command: if i % 2 == 0 {
+                    "cargo test --workspace"
+                } else {
+                    "cargo clippy"
+                }
+                .into(),
+                ran: Duration::from_secs(100),
+                waited: Duration::from_secs(10),
+                peak: 1 << 30,
+                code: (i % 12 == 0) as i32,
+                summary: Default::default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_history_view_lists_all_runs_and_narrows_them() {
+        let (mut view, snap) = busy();
+        view.set_history(day(gate::now()));
+        press(&mut view, &snap, &[Key::Char('2')]);
+        assert_eq!(view.tab, Tab::History);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("╭─ history ─") && text.contains("30 runs"),
+            "{text}"
+        );
+        // The view on show is named in the header, and a click on another's key shows that one.
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(
+            f.row(1).contains(" 2 history ") && !f.row(1).contains("overview"),
+            "{}",
+            f.row(1)
+        );
+        let wide = view.draw(&snap, 0, 170, 40);
+        let names = " 1  overview   2 history    3  checkouts   4  settings";
+        assert!(wide.row(1).contains(names), "{}", wide.row(1));
+
+        // The arrows go through the runs listed, and Enter opens one.
+        press(&mut view, &snap, &[Key::Down, Key::Down]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[1])));
+        press(&mut view, &snap, &[Key::Char('f')]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains("3 runs (30 in all) · failed only"), "{text}");
+        press(&mut view, &snap, &[Key::Home, Key::Down]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[12])));
+        press(&mut view, &snap, &[Key::Enter]);
+        assert!(view.open.is_some());
+        // → in the opened run goes to the next one listed, not to the next of all.
+        press(&mut view, &snap, &[Key::Right, Key::Esc]);
+        assert_eq!(view.selected, Some(Target::Run(view.run_ids[24])));
+        assert_eq!(view.tab, Tab::History);
+
+        // A filter, typed: capitals count for nothing, a q is part of it, and it narrows as it is typed.
+        press(&mut view, &snap, &[Key::Char('f')]);
+        let typed: Vec<Key> = "/SMELTq".chars().map(Key::Char).collect();
+        press(&mut view, &snap, &typed);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("filter: SMELTq▏") && text.contains("no run is like that"),
+            "{text}"
+        );
+        assert!(!view.quit);
+        press(&mut view, &snap, &[Key::Backspace, Key::Enter]);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("10 runs (30 in all) · with \"SMELT\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("Smelter") && !text.contains("geothermal") && !text.contains("hub  ")
+        );
+        // Esc: first all runs again, then nothing selected.
+        press(&mut view, &snap, &[Key::Down, Key::Esc]);
+        assert!(view.filter.is_empty() && view.selected.is_some());
+        press(&mut view, &snap, &[Key::Esc]);
+        assert_eq!(view.selected, None);
+
+        // It scrolls to the selection and by the wheel; 1 and Tab go to the other views.
+        let f = view.draw(&snap, 0, 150, 20);
+        assert!(f.text().contains("1–11 of 30"));
+        view.handle(
+            Event::Wheel {
+                x: 20,
+                y: 8,
+                up: false,
+            },
+            &snap,
+        );
+        assert!(view.draw(&snap, 0, 150, 20).text().contains("4–14 of 30"));
+        press(&mut view, &snap, &[Key::End]);
+        assert!(view.draw(&snap, 0, 150, 20).text().contains("20–30 of 30"));
+        press(&mut view, &snap, &[Key::Tab]);
+        assert_eq!(view.tab, Tab::Checkouts);
+        press(&mut view, &snap, &[Key::Tab]);
+        assert_eq!(view.tab, Tab::Settings);
+        press(&mut view, &snap, &[Key::Tab]);
+        assert_eq!(view.tab, Tab::Overview);
+        press(&mut view, &snap, &[Key::BackTab]);
+        assert_eq!(view.tab, Tab::Settings);
+        press(&mut view, &snap, &[Key::Char('1')]);
+        assert_eq!(view.tab, Tab::Overview);
+        let f = view.draw(&snap, 0, 150, 40);
+        let x = at(&f.row(1), " 2 ");
+        view.handle(Event::Click { x: x + 1, y: 1 }, &snap);
+        assert_eq!(view.tab, Tab::History);
+        // With a run opened, a view's key closes it and shows the view.
+        press(&mut view, &snap, &[Key::Down, Key::Enter, Key::Char('3')]);
+        assert!(view.open.is_none() && view.tab == Tab::Checkouts);
+    }
+
+    #[test]
+    fn the_checkouts_view_sums_up_each_checkout_and_leads_to_its_runs() {
+        let (mut view, snap) = busy();
+        view.set_history(day(gate::now()));
+        press(&mut view, &snap, &[Key::Char('3')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.text().contains("╭─ checkouts ─") && f.text().contains("5 in the last 24 h"));
+        // Those that run come first, then those that wait, then the others by their newest run.
+        let order: Vec<usize> = ["geothermal", "smelter", "spaceport", "hub", "Smelter"]
+            .iter()
+            .map(|place| row_with(&f, &format!("│ {place} ")))
+            .collect();
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "{order:?}\n{}",
+            f.text()
+        );
+        let row = f.row(order[0]);
+        assert!(
+            row.contains("runs in build 3") && row.contains("16m40s     1m40s"),
             "{row}"
         );
-        let [first, second] = queue_rows(0, Class::Build, &e, 34);
-        assert_eq!(shown(&first), " 1 build a-checkout-with-a-… 1m35s");
-        assert_eq!(width_of(&shown(&second)), 34);
-        assert!(shown(&second).starts_with("   python -I"));
+        assert!(row.contains("   10       —  "), "{row}");
+        assert!(row.contains("2m ✓ cargo clippy"), "{row}");
+        assert!(f.row(order[2]).contains("#1 in build line 3"));
+        let hub = f.row(order[3]);
+        assert!(
+            hub.contains("—                        10       3  ")
+                && hub.contains("1m ✗ cargo test"),
+            "{hub}"
+        );
+
+        // Enter on a checkout shows its runs in the history.
+        press(
+            &mut view,
+            &snap,
+            &[Key::Down, Key::Down, Key::Down, Key::Down],
+        );
+        assert_eq!(view.selected, Some(Target::Place("hub".into())));
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(f.row(order[3]).contains("│▌hub"));
+        press(&mut view, &snap, &[Key::Enter]);
+        assert_eq!((view.tab, view.filter.as_str()), (Tab::History, "hub"));
+        assert!(shows(&mut view, &snap).contains("10 runs (30 in all) · with \"hub\""));
+        // A click selects a checkout, a second one opens it.
+        press(&mut view, &snap, &[Key::Char('3')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, "│ Smelter ");
+        view.handle(Event::Click { x: 30, y }, &snap);
+        assert_eq!(view.selected, Some(Target::Place("Smelter".into())));
+        view.draw(&snap, 0, 150, 40);
+        view.handle(Event::Click { x: 30, y }, &snap);
+        assert_eq!((view.tab, view.filter.as_str()), (Tab::History, "Smelter"));
     }
 
     #[test]
-    fn panels_have_a_titled_border_and_their_rows_inside() {
-        let mut f = Frame::new(40, 6);
-        let rows = vec![
-            (vec![(ink(TEXT), "first".to_string())], PANEL),
-            (vec![(ink(TEXT), "x".repeat(60))], STRIPE),
-        ];
-        let status = vec![(ink(MUTED), "2/2 busy".to_string())];
-        f.panel(Area::new(1, 1, 30, 4), "build", &status, ACCENT, &rows);
-        assert_eq!(f.row(0), " ".repeat(40));
-        assert_eq!(
-            f.row(1),
-            format!(" ╭─ build ───────── 2/2 busy ─╮{}", " ".repeat(9))
-        );
-        assert_eq!(
-            f.row(2),
-            format!(" │ first{}│{}", " ".repeat(22), " ".repeat(9))
-        );
-        assert_eq!(
-            f.row(3),
-            format!(" │ {} │{}", "x".repeat(26), " ".repeat(9))
-        );
-        assert_eq!(f.row(4), format!(" ╰{}╯{}", "─".repeat(28), " ".repeat(9)));
-        // The second row sits on the stripe background, inside the border only.
-        assert_eq!(f.cells[3 * 40 + 2].2, STRIPE);
-        assert_eq!(f.cells[3 * 40 + 1].2, PANEL);
-        assert_eq!(f.cells[3 * 40].2, BASE);
-    }
+    fn x_asks_first_and_y_leaves_the_request_for_that_fgate_alone() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "end");
+        let asked = |snap: &Snapshot, pid: u32, since: u64| {
+            snap.config
+                .dir
+                .join("end")
+                .join(format!("{pid}-{since}"))
+                .exists()
+        };
+        // Nothing selected, or a finished run: nothing to end.
+        press(&mut view, &snap, &[Key::Char('x')]);
+        assert!(view.confirm.is_none());
+        assert!(shows(&mut view, &snap).contains("select a running job or a waiter first"));
+        press(&mut view, &snap, &[Key::End, Key::Char('x')]);
+        assert!(shows(&mut view, &snap).contains("a finished run has nothing left to end"));
 
-    #[test]
-    fn chips_bring_their_own_background() {
-        let mut f = Frame::new(10, 1);
-        f.spans(0, 0, 10, &[(ink(TEXT), "a".into()), (KEYCAP, " k ".into())]);
-        assert_eq!(f.cells[0].2, BASE);
-        assert!(f.cells[1..4].iter().all(|c| c.2 == STRIPE));
-        assert_eq!(f.cells[4].2, BASE);
-    }
-
-    #[test]
-    fn wide_characters_take_two_cells_and_never_split() {
-        let mut f = Frame::new(6, 1);
-        f.spans(0, 0, 6, &[(ink(TEXT), "a漢b".to_string())]);
-        assert_eq!(f.row(0), "a漢b  ");
-        // A wide character that doesn't fit is left out.
-        let mut f = Frame::new(3, 1);
-        f.spans(0, 0, 3, &[(ink(TEXT), "ab漢".to_string())]);
-        assert_eq!(f.row(0), "ab ");
-        assert_eq!(clip("漢字漢字", 5), "漢字…");
-        assert_eq!(width_of("✓ ✗ ◆ › … ━"), 11);
-    }
-
-    #[test]
-    fn rendering_sets_colours_only_where_they_change_and_never_touches_the_last_column() {
-        let mut f = Frame::new(4, 2);
-        f.spans(
-            0,
-            0,
-            4,
-            &[
-                (bold(ACCENT), "ab".to_string()),
-                (ink(TEXT), "cd".to_string()),
-            ],
+        // A job: the question names it; any key but y leaves it running.
+        press(&mut view, &snap, &[Key::Home, Key::Char('x')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        let text = f.text();
+        assert!(
+            text.contains("╭─ end this job? ─") && text.contains("geothermal runs"),
+            "{text}"
         );
-        let out = f.render();
-        assert_eq!(
-            out.matches("\x1b[0;38;2;255;140;60;48;2;15;19;25;1m")
-                .count(),
-            1
+        assert!(text.contains("cargo test --workspace") && text.contains(" y  end it"));
+        press(&mut view, &snap, &[Key::Char('q')]);
+        let since = snap.slots[0].1[0].as_ref().unwrap().since;
+        assert!(view.confirm.is_none() && !view.quit && !asked(&snap, 11, since));
+        // The footer offers x while a job is selected; a click beside the question leaves things too.
+        let f = view.draw(&snap, 0, 150, 40);
+        let x = at(&f.row(38), " x ");
+        view.handle(Event::Click { x: x + 1, y: 38 }, &snap);
+        assert!(view.confirm.is_some());
+        view.draw(&snap, 0, 150, 40);
+        view.handle(Event::Click { x: 3, y: 3 }, &snap);
+        assert!(view.confirm.is_none() && !asked(&snap, 11, since));
+
+        // y, typed or clicked, asks its fgate, and the job's card says so until it is gone.
+        press(&mut view, &snap, &[Key::Char('x')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, " y  end it");
+        let x = at(&f.row(y), " y ");
+        view.handle(Event::Click { x: x + 1, y }, &snap);
+        assert!(view.confirm.is_none() && asked(&snap, 11, since));
+        assert!(!asked(&snap, 12, since) && !asked(&snap, 11, since + 1));
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(
+            f.text()
+                .contains("asked geothermal's fgate to end its command")
         );
         assert!(
-            out.contains("ab\x1b[0;38;2;218;226;235;48;2;15;19;25mc\x1b[0;48;2;15;19;25m\x1b[K")
+            f.row(row_with(&f, "geothermal  ")).contains("ending…"),
+            "{}",
+            f.text()
         );
-        assert!(!out.contains('d'));
+        assert!(!f.row(row_with(&f, "smelter  ")).contains("ending…"));
+        snap.slots[0].1[0] = None;
+        view.follow_requests(&snap);
+        assert!(view.asked.is_empty());
+
+        // A waiter, from its opened view; and an fgate that does not answer is an older one: the request goes.
+        press(
+            &mut view,
+            &snap,
+            &[Key::Home, Key::Down, Key::Enter, Key::Char('x')],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("╭─ take it out of the line? ─") && text.contains("spaceport waits"),
+            "{text}"
+        );
+        press(&mut view, &snap, &[Key::Char('y')]);
+        let waits = snap.waiting[0].1.since;
+        assert!(asked(&snap, 13, waits));
+        assert!(shows(&mut view, &snap).contains("asked spaceport's fgate to leave the line"));
+        view.follow_requests(&snap);
+        assert_eq!(view.asked.len(), 1);
+        if let Some(long_ago) = Instant::now().checked_sub(UNHEARD) {
+            view.asked[0].2 = long_ago;
+            view.follow_requests(&snap);
+            assert!(view.asked.is_empty() && !asked(&snap, 13, waits));
+            assert!(
+                shows(&mut view, &snap)
+                    .contains("spaceport's fgate did not answer: it is an older version")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
+    }
+
+    #[test]
+    fn the_settings_view_changes_values_and_saves_them_into_the_file() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "settings");
+        let row = |key: &str, value: &str| format!("{key:<20}{value}");
+        press(&mut view, &snap, &[Key::Char('4')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        let text = f.text();
+        assert!(
+            text.contains("╭─ settings ─") && text.contains("config.txt"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&row("build_slots", "1 ")) && text.contains(&row("cpu_percent", "40%"))
+        );
+        assert!(text.contains(&row("capture", "on")) && text.contains(&row("night_from", "23:00")));
+        // Of the limits the night has its own of, the day's count now.
+        assert!(
+            f.row(row_with(&f, "│ build_slots "))
+                .contains("● builds and test runs at once")
+        );
+        assert!(!f.row(row_with(&f, "│ night_build_slots ")).contains('●'));
+        // Nothing is selected yet: nothing to change.
+        press(&mut view, &snap, &[Key::Right]);
+        assert!(shows(&mut view, &snap).contains("select a setting first"));
+
+        // → and ← change the selected one, within what it can be; back at the file's value, nothing is changed.
+        press(&mut view, &snap, &[Key::Down, Key::Right, Key::Char('+')]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains(&row("build_slots", "3  was 1")), "{text}");
+        assert!(text.contains("1 changed, not saved yet"));
+        press(
+            &mut view,
+            &snap,
+            &[Key::Left, Key::Left, Key::Char('-'), Key::Left],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains(&row("build_slots", "1 ")) && !text.contains("not saved yet"),
+            "{text}"
+        );
+
+        // Enter types a value: digits only, and they do not change the view; more than the most is the most.
+        press(&mut view, &snap, &[Key::End, Key::Home]);
+        for _ in 0..5 {
+            press(&mut view, &snap, &[Key::Down]);
+        }
+        assert_eq!(view.selected, Some(Target::Setting(5)));
+        press(
+            &mut view,
+            &snap,
+            &[Key::Enter, Key::Char('5'), Key::Char('x'), Key::Char('2')],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(text.contains(&row("cpu_percent", "52▏ 0 to 100")), "{text}");
+        assert!(text.contains("cpu_percent = 52▏") && view.tab == Tab::Settings);
+        press(
+            &mut view,
+            &snap,
+            &[Key::Backspace, Key::Char('5'), Key::Enter],
+        );
+        assert!(shows(&mut view, &snap).contains(&row("cpu_percent", "55%  was 40%")));
+        press(
+            &mut view,
+            &snap,
+            &[
+                Key::Enter,
+                Key::Char('9'),
+                Key::Char('9'),
+                Key::Char('9'),
+                Key::Enter,
+            ],
+        );
+        assert!(shows(&mut view, &snap).contains(&row("cpu_percent", "100%  was 40%")));
+        press(&mut view, &snap, &[Key::Enter, Key::Char('7'), Key::Esc]);
+        assert!(shows(&mut view, &snap).contains(&row("cpu_percent", "100%  was 40%")));
+        // d is the default; Esc drops what is changed, and only then the selection.
+        press(&mut view, &snap, &[Key::Char('d')]);
+        assert!(!shows(&mut view, &snap).contains("not saved yet"));
+        press(
+            &mut view,
+            &snap,
+            &[Key::Right, Key::Up, Key::Left, Key::Esc],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("dropped 2 changes") && !text.contains("not saved yet"),
+            "{text}"
+        );
+        assert_eq!(view.selected, Some(Target::Setting(4)));
+        assert!(!snap.config.file().exists());
+
+        // s writes the changes into the file, with its comments; the view then shows the file again.
+        press(&mut view, &snap, &[Key::Char('s')]);
+        assert!(shows(&mut view, &snap).contains("nothing is changed"));
+        press(&mut view, &snap, &[Key::Right, Key::Char('s')]);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("saved jobs: commands that start from now on use it"),
+            "{text}"
+        );
+        assert!(text.contains(&row("jobs", "7 ")) && !text.contains("not saved yet"));
+        let file = std::fs::read_to_string(snap.config.file()).unwrap();
+        assert!(
+            file.contains("unless it sets its own:\njobs = 7\n# Each gated"),
+            "{file}"
+        );
+        // A change made to the file elsewhere shows at the next look; one made here stays beside it.
+        press(&mut view, &snap, &[Key::Left]);
+        std::fs::write(snap.config.file(), file.replace("mem_gb = ", "mem_gb = 1")).unwrap();
+        view.edits.read(&snap.config);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains(&row("jobs", "6  was 7"))
+                && text.contains(&row("night_mem_gb", "110 GB")),
+            "{text}"
+        );
+
+        // A click selects a setting, a second one types its value; Esc at last selects nothing.
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, "│ night_until ");
+        view.handle(Event::Click { x: 12, y }, &snap);
+        assert_eq!(view.selected, Some(Target::Setting(9)));
+        view.draw(&snap, 0, 150, 40);
+        view.handle(Event::Click { x: 12, y }, &snap);
+        assert_eq!(view.edits.typing.as_deref(), Some(""));
+        press(&mut view, &snap, &[Key::Esc, Key::Esc, Key::Esc]);
+        assert_eq!(view.selected, None);
+        // In a short terminal the list scrolls to the selected setting.
+        press(&mut view, &snap, &[Key::End]);
+        let f = view.draw(&snap, 0, 150, 16);
+        assert!(
+            f.text().contains("▌watch_lines") && !f.text().contains("build_slots  "),
+            "{}",
+            f.text()
+        );
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
     }
 }

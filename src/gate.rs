@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
+use crate::progress::Progress;
 use crate::switch::{self, Take, TargetLock};
 use crate::sys::{try_lock, unlock};
 
@@ -27,7 +28,7 @@ const POLL: Duration = Duration::from_millis(500);
 /// How often a waiter says where it stands when nothing changed.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
     Build,
     Gpu,
@@ -233,10 +234,45 @@ fn others_running(config: &Config) -> Vec<(Class, String)> {
         .collect()
 }
 
+/// Where `fgate watch` leaves its request for an fgate to end its command or to leave the line: a file named after
+/// that fgate's process and since when it holds its slot or waits, so a request never reaches a later one. Older
+/// fgates do not look there.
+fn end_path(config: &Config, pid: u32, since: u64) -> PathBuf {
+    config.dir.join("end").join(format!("{pid}-{since}"))
+}
+
+/// Asks the fgate `pid`, which holds a slot or waits since `since`, to end. Says whether the request was left.
+pub fn ask_to_end(config: &Config, pid: u32, since: u64) -> bool {
+    let path = end_path(config, pid, since);
+    path.parent()
+        .is_some_and(|dir| fs::create_dir_all(dir).is_ok())
+        && fs::write(&path, "").is_ok()
+}
+
+/// Whether this fgate, holding a slot or waiting since `since`, is asked to end.
+pub fn asked_to_end(config: &Config, since: u64) -> bool {
+    end_path(config, std::process::id(), since).exists()
+}
+
+/// Takes a request back, or clears one that was answered.
+pub fn forget_end(config: &Config, pid: u32, since: u64) {
+    let _ = fs::remove_file(end_path(config, pid, since));
+}
+
+/// The start of what `describe` wrote: since when.
+fn since_of(text: &str) -> u64 {
+    text.lines()
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 /// A slot this process holds; dropping it (or ending) frees it.
 pub struct Held {
     file: Option<File>,
     pub index: usize,
+    /// Since when, as the slot says it (Unix seconds).
+    pub since: u64,
     path: PathBuf,
     /// Where the usage line starts, just after what the holder wrote.
     usage_at: u64,
@@ -270,6 +306,7 @@ impl Held {
 }
 
 /// A slot holder or waiter, as `fgate watch` shows it.
+#[derive(Clone)]
 pub struct Entry {
     /// Since when it holds the slot or waits (Unix seconds).
     pub since: u64,
@@ -279,6 +316,8 @@ pub struct Entry {
     pub command: String,
     /// What a holder's job uses, once it has said.
     pub usage: Option<crate::sys::Usage>,
+    /// The target lock a waiter needs, if its build needs one (`switch`).
+    pub needs: Option<String>,
 }
 
 impl Entry {
@@ -288,11 +327,10 @@ impl Entry {
         let pid = lines.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let place = lines.next().unwrap_or("?").to_string();
         let command = lines.next().unwrap_or("?").to_string();
-        let usage = lines.next().and_then(|l| {
-            let mut n = l
-                .strip_prefix("usage")?
-                .split_whitespace()
-                .map(str::parse::<u64>);
+        // After them: what a holder's job uses, or the lock a waiter needs.
+        let more = lines.next().unwrap_or("");
+        let usage = more.strip_prefix("usage").and_then(|l| {
+            let mut n = l.split_whitespace().map(str::parse::<u64>);
             Some(crate::sys::Usage {
                 memory: n.next()?.ok()?,
                 peak: n.next()?.ok()?,
@@ -306,6 +344,7 @@ impl Entry {
             place,
             command,
             usage,
+            needs: more.strip_prefix(NEEDS).map(str::to_string),
         }
     }
 
@@ -342,14 +381,19 @@ pub struct Done {
     pub waited: Duration,
     pub peak: u64,
     pub code: i32,
+    /// What its output said, in counts: tests run and failed, errors, warnings. Empty when its output was not
+    /// kept or said nothing of the kind, and for runs of an fgate that did not read it.
+    pub summary: Progress,
 }
 
 impl Done {
-    /// One tab-separated line, as the history keeps it (without the line end).
+    /// One tab-separated line, as the history keeps it (without the line end): eight fields, and a ninth with the
+    /// summary when there is one. Older fgates read the first eight.
     pub fn line(&self) -> String {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let summary = self.summary.json(false);
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{summary}",
             self.ended,
             self.class,
             clean(&self.place),
@@ -357,7 +401,8 @@ impl Done {
             self.ran.as_secs(),
             self.waited.as_secs(),
             self.peak,
-            self.code
+            self.code,
+            if summary.is_empty() { "" } else { "\t" }
         )
     }
 
@@ -375,6 +420,10 @@ impl Done {
             waited: Duration::from_secs(f[5].parse().ok()?),
             peak: f[6].parse().ok()?,
             code: f[7].parse().ok()?,
+            summary: f
+                .get(8)
+                .map(|json| Progress::parse(json))
+                .unwrap_or_default(),
         })
     }
 }
@@ -419,6 +468,8 @@ pub fn history(config: &Config, n: usize) -> Vec<Done> {
 struct Ticket {
     file: Option<File>,
     path: PathBuf,
+    /// Since when, as the ticket says it (Unix seconds).
+    since: u64,
 }
 
 impl Drop for Ticket {
@@ -451,7 +502,11 @@ fn take_ticket(config: &Config, class: Class, line: &str, lock: Option<&Path>) -
         write(&mut f, &text);
         f
     });
-    Ticket { file, path }
+    Ticket {
+        file,
+        path,
+        since: since_of(&text),
+    }
 }
 
 /// The target lock a waiter needs, from its ticket.
@@ -553,6 +608,12 @@ pub fn acquire(
             read = (changed, Instant::now());
         }
         let config = fresh.as_ref().unwrap_or(config);
+        if asked_to_end(config, ticket.since) {
+            eprintln!("fgate: taken out of the line from fgate watch");
+            forget_end(config, std::process::id(), ticket.since);
+            drop(ticket);
+            std::process::exit(130);
+        }
         let waiting = line_up(config, class);
         let me = waiting.iter().position(|(p, _)| *p == ticket.path);
         let place = me.unwrap_or(0);
@@ -683,6 +744,7 @@ pub fn acquire(
                         let held = Held {
                             file: Some(file),
                             index,
+                            since: since_of(&text),
                             path: slot_path(config, class, index),
                             usage_at: text.len() as u64,
                             handed_back: (class == Class::Solo).then(|| handed_back_path(config)),
@@ -812,5 +874,75 @@ mod tests {
         // its place at the front for when the folder is free.
         let ahead = |me: usize| held[..me].iter().filter(|h| !**h).count();
         assert_eq!((ahead(1), ahead(2), ahead(6)), (0, 1, 3));
+    }
+
+    #[test]
+    fn a_history_line_has_a_ninth_field_only_when_the_output_said_something() {
+        let mut done = Done {
+            ended: 1_700_000_000,
+            class: "build".into(),
+            place: "hub".into(),
+            command: "cargo test\t--workspace".into(),
+            ran: Duration::from_secs(68),
+            waited: Duration::from_secs(5),
+            peak: 1 << 30,
+            code: 101,
+            summary: Progress::default(),
+        };
+        // As every fgate before wrote it, and still reads it.
+        let plain = "1700000000\tbuild\thub\tcargo test --workspace\t68\t5\t1073741824\t101";
+        assert_eq!(done.line(), plain);
+        let back = Done::parse(plain).unwrap();
+        assert!(back.summary.is_empty() && back.line() == plain);
+
+        done.summary = Progress {
+            tests: 809,
+            passed: 803,
+            failed: 1,
+            ignored: 5,
+            warnings: 2,
+            failed_names: vec!["only the counts go into the history".into()],
+            ..Progress::default()
+        };
+        let line = done.line();
+        assert_eq!(
+            line,
+            format!("{plain}\t{{\"f\":1,\"i\":5,\"p\":803,\"t\":809,\"w\":2}}")
+        );
+        // An older fgate reads the first eight fields of it.
+        let old: Vec<&str> = line.split('\t').collect();
+        assert_eq!((old.len(), old[7]), (9, "101"));
+        let back = Done::parse(&line).unwrap();
+        assert_eq!(back.summary.trouble().as_deref(), Some("1 of 809 failed"));
+        assert_eq!(back.line(), line);
+        // A ninth field that is not understood counts as nothing said.
+        assert!(
+            Done::parse(&format!("{plain}\tlater"))
+                .unwrap()
+                .summary
+                .is_empty()
+        );
+        assert!(Done::parse("1\tbuild\thub").is_none());
+    }
+
+    #[test]
+    fn a_request_to_end_reaches_only_the_fgate_it_names() {
+        let dir = std::env::temp_dir().join(format!("fgate-end-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = Config::defaults(dir.clone());
+        let me = std::process::id();
+        assert!(!asked_to_end(&config, 77));
+        // Another process, or this one since another time: not this one.
+        assert!(ask_to_end(&config, me + 1, 77) && ask_to_end(&config, me, 78));
+        assert!(!asked_to_end(&config, 77));
+        assert!(ask_to_end(&config, me, 77));
+        assert!(asked_to_end(&config, 77));
+        forget_end(&config, me, 77);
+        assert!(!asked_to_end(&config, 77) && asked_to_end(&config, 78));
+        // What a holder and a waiter write says since when, which the request names.
+        assert_eq!(since_of("1700000000\n42\nhub\ncargo test"), 1_700_000_000);
+        assert!(now() - since_of(&describe("cargo test")) <= 1);
+        assert_eq!(since_of(""), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

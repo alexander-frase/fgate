@@ -5,7 +5,8 @@
 //! fgate --gpu <program> …              the GPU slot: games, renderers, screenshot scripts
 //! fgate --solo <program> …             alone on the machine, for performance measurements
 //! fgate status                         who holds the slots, who is waiting
-//! fgate watch                          the same, live, with memory, CPU, each job's output and recent runs
+//! fgate watch                          the same, live, with keys and the mouse: each job's progress and output,
+//!                                      the history, the checkouts, ending a job, the settings
 //! fgate peek [name]                    a job's output as it comes, or how a finished run ended
 //! fgate hook [options]                the agent hook: refuses ungated cargo, C++ (and GPU) commands
 //! ```
@@ -21,12 +22,14 @@ mod config;
 mod gate;
 mod hook;
 mod output;
+mod progress;
 mod shim;
 mod switch;
 mod sys;
 mod watch;
 
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,7 +45,11 @@ const HELP: &str = "fgate: the build gate (https://github.com/alexander-frase/fg
                                ends or for solo_minutes; normal priority, no CPU ceiling
   fgate --version              print fgate's version
   fgate status                 show the slots and the line
-  fgate watch                  a live view of the slots, the line and recent runs (Ctrl+C ends it)
+  fgate watch                  a live view of the slots, the line and recent runs, with keys and the mouse:
+                               the arrows or a click select a job, a waiter or a run, Enter opens it (its facts,
+                               its build and test progress, its whole output to scroll and search), x ends a job
+                               or takes a waiter out of the line, 1 2 3 4 show the overview, the history, the
+                               checkouts and the settings, ? shows every key, q or Ctrl+C closes it
   fgate peek [name]            follow a running job's output, or show how a finished run ended; name is the
                                checkout's name as watch shows it (or `fgate peek <class> <slot>`)
   fgate hook [options]        agent hook for Claude Code and Copilot (reads the tool call on stdin)
@@ -60,9 +67,9 @@ build is using keeps its place in line without taking a slot, and the jobs behin
 meanwhile. A gated command that is not cargo (a script) gets fgate's `cargo` first on its PATH, so the
 cargo it runs gets the same clean and keep. After `cargo publish` or `cargo package`, the workspace's packages are
 cleaned, so the next build compiles the real sources, not the copy the verify step built.
-When fgate's output goes to a pipe or file (an agent's shell), the command's output is passed on unchanged and its
-last lines are kept for `fgate peek` and `fgate watch` (capture), which shows each running job's newest lines
-(watch_lines).
+When fgate's output goes to a pipe or file (an agent's shell), the command's output is passed on unchanged and kept
+(capture): its last lines for `fgate peek`, all of it up to 4 MB for `fgate watch`, which shows each running job's
+newest lines (watch_lines), how far its build or its tests are, and the whole output of a job or run you open.
 Settings: config.txt in fgate's folder (`fgate status` shows where), or FGATE_* environment variables.";
 
 /// Set for everything fgate runs: a gated command that starts another `fgate …` already holds a slot.
@@ -107,7 +114,7 @@ fn main() -> ExitCode {
             gate::print_status(&Config::load());
             ExitCode::SUCCESS
         }
-        Some("watch") => watch::run(),
+        Some("watch") => watch::run(&args[1..]),
         Some("peek") => output::peek(&args[1..]),
         Some("hook") => hook::run(&args[1..]),
         Some("--gpu") => run(gate::Class::Gpu, &args[1..]),
@@ -231,6 +238,26 @@ fn run(class: gate::Class, command: &[String]) -> ! {
             }
         });
     }
+    // Ends the command when `fgate watch` asks for it; the run is recorded as any other.
+    let stopped = Arc::new(AtomicBool::new(false));
+    if let Some(job) = job.clone() {
+        let (held, stopped, config) = (held.clone(), stopped.clone(), config.clone());
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let since = match held.lock().as_deref() {
+                    Ok(Some(held)) => held.since,
+                    _ => break,
+                };
+                if gate::asked_to_end(&config, since) {
+                    eprintln!("fgate: asked from fgate watch to end this command: ending it");
+                    stopped.store(true, Ordering::SeqCst);
+                    job.end();
+                    break;
+                }
+            }
+        });
+    }
     // A solo run hands the machine back after solo_minutes, so one that hangs can't hold up every agent.
     if solo && config.solo_minutes > 0 {
         let held = held.clone();
@@ -265,7 +292,16 @@ fn run(class: gate::Class, command: &[String]) -> ! {
     let peak = job.as_deref().map(sys::Job::peak_memory).unwrap_or(0);
     let exit_code = status.as_ref().map_or(127, code);
     let hit = job.as_deref().is_some_and(|job| job.hit_ceiling(exit_code));
-    let mut summary = format!("fgate: done in {}", gate::duration(ran));
+    let stopped = stopped.load(Ordering::SeqCst);
+    let mut summary = format!(
+        "fgate: {} {}",
+        if stopped {
+            "ended from fgate watch after"
+        } else {
+            "done in"
+        },
+        gate::duration(ran)
+    );
     if peak > 0 {
         summary += &format!(", peak memory {}", gate::size(peak));
     }
@@ -288,7 +324,11 @@ fn run(class: gate::Class, command: &[String]) -> ! {
     // Before the slot goes to the next build, which may clean these executables away.
     after(&config, command, shared.as_ref(), &status);
     drop(lock);
-    let done = gate::Done {
+    let since = held
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().map(|h| h.since));
+    let mut done = gate::Done {
         ended: gate::now(),
         class: class.name().into(),
         place: gate::here(),
@@ -297,7 +337,12 @@ fn run(class: gate::Class, command: &[String]) -> ! {
         waited,
         peak,
         code: exit_code,
+        summary: capture
+            .as_ref()
+            .map(|capture| capture.progress())
+            .unwrap_or_default(),
     };
+    done.summary.stopped = stopped;
     // Also before the slot is given back, so `fgate peek` finds the run once the slot is free.
     if let Some(capture) = capture {
         capture.finish(&done);
@@ -307,6 +352,9 @@ fn run(class: gate::Class, command: &[String]) -> ! {
         held.take();
     }
     gate::record(&config, &done);
+    if let Some(since) = since {
+        gate::forget_end(&config, std::process::id(), since);
+    }
     // Ends what the command left running. On Windows that happens when fgate exits with the job still open
     // (closing it first would end fgate too, and replace the command's exit code).
     if let Some(job) = &job {

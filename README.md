@@ -5,10 +5,10 @@
 Run five or ten coding agents (Claude Code, or anything else with a shell) on one machine and sooner or later
 they all start `cargo build` at once. Memory fills up, the machine freezes, and builds die with "out of memory".
 fgate makes them take turns. Each heavy command waits in a fair line for a free slot, then runs unchanged at low
-priority, within a memory and CPU ceiling. `fgate watch` shows the whole thing live. It runs on Windows, Linux and
-macOS.
+priority, within a memory and CPU ceiling. `fgate watch` shows the whole thing live, and is where you look into a
+job, read its output, end one that hangs, and change the settings. It runs on Windows, Linux and macOS.
 
-![fgate watch: three builds and four GPU runs in their slots with their newest output, the machine's memory and CPU, and the recent runs](docs/fgate-watch.png)
+![fgate watch: two builds and a GPU run in their slots, each with its time against the usual and its newest output; the machine's memory and CPU, the last day's stats and the limits beside them; the recent runs below; the header names the views](docs/fgate-watch.png)
 
 ```text
 fgate cargo test -p my_crate        waits for a build slot, then runs the command unchanged
@@ -16,7 +16,8 @@ fgate --gpu my_game.exe --shots     waits for the GPU slot (games, renderers, sc
 fgate --now cargo publish           skips the line: small commands, within a small memory ceiling
 fgate --solo my_game.exe --bench    alone on the machine: a performance measurement, while nothing else runs
 fgate status                        who holds the slots, who is waiting
-fgate watch                         the same, live: memory, CPU, each job's usage and output, recent runs, stats
+fgate watch                         the same, live, with keys and the mouse: each job's progress and output,
+                                    the history, the checkouts, ending a job, the settings
 fgate peek [name]                   a running job's output as it comes, or how a finished run ended
 fgate hook [options]                an agent hook (Claude Code, Copilot) that refuses cargo and C++ builds without fgate
 ```
@@ -91,8 +92,10 @@ Keep solo runs short, and never use them for builds: every other agent waits whi
 ### Seeing what a job is doing: `fgate peek`
 
 An agent's command writes its output into the agent's shell, where nobody else sees it. When fgate's own output goes
-to a pipe or a file like that, fgate passes the command's output on unchanged and keeps its last 200 lines in its
-folder. `fgate watch` shows each running job's newest lines under it (`watch_lines`, 3), and `fgate peek` follows one:
+to a pipe or a file like that, fgate passes the command's output on unchanged and keeps it in its folder: the last
+200 lines for `fgate peek`, and all of it, up to 4 MB, for `fgate watch`. `fgate watch` shows each running job's
+newest lines under it (`watch_lines`, 3) and its whole output when you open the job; `fgate peek` follows one in a
+shell:
 
 ```text
 $ fgate peek geothermal
@@ -107,11 +110,59 @@ test erosion::keeps_rivers ... FAILED
 
 The name is the checkout's name, as `watch` shows it; `fgate peek gpu 1` picks a slot, and `fgate peek` alone the only
 running job. After a run ends, its last 40 lines stay with the last 50 runs, so `fgate peek geothermal` still shows how
-it ended.
+it ended; `fgate watch` has those runs' whole output.
 
 Output that goes to a terminal is left alone, with its colours and progress bars: whoever sits there sees it already.
 Lines come from both streams in the order they came, without colour codes. A Python script's output shows as it is
 printed, because fgate sets `PYTHONUNBUFFERED=1` unless the command sets its own. `capture = 0` turns it off.
+
+### The whole machine at a glance: `fgate watch`
+
+`fgate watch` is the live view of the gate: who holds each slot and what its job uses, who waits, the machine's
+memory and CPU, the runs that ended last, and the last 24 hours summed up. It only reads what the gate keeps in its
+folder, so open and close it whenever you like. In a terminal it takes the keyboard and the mouse:
+
+| Key | What it does |
+| --- | --- |
+| `↑` `↓` (or `j` `k`), a click | select a running job, a waiter or a finished run |
+| `Enter`, a second click | open what is selected: its facts and its output |
+| `x` | end the selected job, or take the selected waiter out of the line (it asks first) |
+| `1` `2` `3` `4`, `Tab`, a click in the header | the overview, the history, the checkouts, the settings |
+| `?` | every key of the view on show |
+| `m` | hand the mouse back to the terminal, to select text; again takes it back |
+| `q`, `Ctrl+C` | close |
+
+**How far a job is.** fgate reads what a build's and a test run's output says as it comes: cargo's `Compiling` lines,
+the compiler's errors and warnings, each test's result (libtest, cargo-nextest, ctest), and the steps of ninja and
+CMake. A job's card shows it as one row: its tests as a bar, red where one failed, with `412 of 809 · 1 failed`; or
+the crate cargo compiles now; or the build's step. Beside the job's time stands how long the same command usually
+takes (the median of its earlier runs that went well), and a job that has written nothing for a minute is marked as
+quiet. It goes by the output alone, so a script that runs cargo is read the same way. A failed run's result then says
+what failed, `1 of 809 failed` or `2 errors`, where its output told.
+
+**An opened job or run.** `Enter` shows the full command, the job's memory and CPU over time, how long it compiled
+and tested, the tests drawn one by one with the failed ones by name, and under that its output with line numbers.
+The output follows its end until you scroll. `e` and `E` jump to the next and the last error or failed test, `/`
+searches (`n` and `N` go on), `w` wraps long lines, `←` `→` go to the neighbouring job or run, and a strip at the
+right edge shows where in the whole output the errors are. For that, fgate keeps each command's whole output beside
+its last lines, up to 4 MB, for the last 50 runs. When a job ends while you read it, the view goes on with the run it
+left.
+
+**History and checkouts.** `2` lists every run the history holds; `f` narrows it to the failed ones and `/` to a text
+in the checkout or the command. `3` has a row for each checkout of the last 24 hours: what it runs or waits for now,
+its runs and how many failed, how long they held slots and waited, and its newest run. `Enter` there shows that
+checkout's runs.
+
+**Ending a job.** `x` on a job or a waiter asks first. On `y`, fgate leaves a request in its folder for the fgate
+that runs that command, which looks for one once a second. It ends the command and everything it started, prints
+`fgate: ended from fgate watch` where the agent reads it, and records the run, which the history shows as
+`ended from watch`. A waiter leaves the line and its fgate exits with code 130.
+
+**Settings.** `4` lists every setting with its value in the settings file and what it does, and marks which of the
+day's and the night's limits count now. `←` `→` change the selected one, `Enter` types a value, `d` is its default.
+Changes are marked until `s` writes them into the file, which keeps its comments; `Esc` drops them.
+
+When its input is not a terminal, `fgate watch` shows the overview without taking keys, as before.
 
 ## Checkouts sharing one target directory
 
@@ -218,15 +269,16 @@ sources, not the packaged copy
 - **Night limits.** Between `night_from` and `night_until` (local time) stricter limits apply, for agents that
   keep working while nobody watches.
 - **History.** Finished commands are logged to `history.log` in fgate's folder (at least the last 4000). `fgate
-  watch` shows them with run time, peak memory, time waited and exit code, and sums up the last 24 hours in a
-  stats panel: runs and failures, how busy the slots were, each class's average and median run time and wait,
-  the longest run, the most memory and the busiest checkout.
+  watch` shows them with run time, peak memory, time waited and how they ended (the exit code, or what failed when
+  the output told), and sums up the last 24 hours in a stats panel: runs and failures, how busy the slots were, each
+  class's average and median run time and wait, the longest run, the most memory and the busiest checkout.
 
 ## Settings
 
 The settings live in `config.txt` in fgate's folder, one file per machine, so every agent counts the same slots.
-fgate writes the file with defaults on first use. Edit it any time: each command reads it when it starts, and a
-waiting command reads it again when it changes. `fgate status` shows where the folder is:
+fgate writes the file with defaults on first use. Edit it any time, in an editor or in `fgate watch` (`4`): each
+command reads it when it starts, and a waiting command reads it again when it changes. `fgate status` shows where the
+folder is:
 
 | System  | fgate's folder                                                  |
 | ------- | --------------------------------------------------------------- |
@@ -353,7 +405,9 @@ mv ~/.cargo/bin/fgate.exe ~/.cargo/bin/fgate-old.exe
 mv ~/fgate-new/bin/fgate.exe ~/.cargo/bin/fgate.exe
 ```
 
-A `fgate watch` that is open keeps showing the old version: restart it.
+A `fgate watch` that is open keeps showing the old version: restart it. Commands that an older fgate started keep
+running under it: `fgate watch` shows their last lines rather than their whole output and no progress, and cannot end
+them (it says so when you try).
 
 ## Platforms
 
@@ -364,6 +418,8 @@ A `fgate watch` that is open keeps showing the old version: restart it.
 | Everything a command started ends with it | Windows job | process group | process group |
 | Hard memory and CPU ceiling | Windows job | systemd scope (cgroups), with a systemd user session | no |
 | Memory and CPU use per command | job accounting | process group (`/proc`), scope peak | process group |
+| Keys and mouse in `watch` | console input | terminal in raw mode, xterm mouse reports | as Linux |
+| Ending a job from `watch` | every process of the Windows job | SIGTERM to the process group, SIGKILL after 5 s | as Linux |
 
 - **Linux.** The ceilings need a systemd user session (`systemd-run --user`), which desktop and most server
   installs have. Where there isn't one (containers, WSL without systemd), fgate runs commands without ceilings and
