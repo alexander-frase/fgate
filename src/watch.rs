@@ -6,12 +6,16 @@
 //! many run and wait, free memory, recent failures). From `WIDE` columns the jobs and the recent runs fill a column
 //! on the left, and the machine, the line and the limits sit in a sidebar on the right; narrower, the machine goes on
 //! top and the line follows the jobs. Each frame is built whole as a grid of cells and written over the last one.
+//!
+//! The sidebar also sums up the last 24 hours from the history (`stats`): how many runs and how many failed, how
+//! busy the slots were, each class's run times and waits, and the longest, heaviest and busiest; narrower, that is
+//! one row under the machine.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::Config;
 use crate::gate::{self, CLASSES, Class, Done, Entry};
@@ -33,6 +37,10 @@ const SIDEBAR_MAX: usize = 54;
 const COMMAND_ROOM: usize = 40;
 /// How far back the header counts failed runs.
 const FAILED_WITHIN: u64 = 600;
+/// How far back the stats look.
+const STATS_WITHIN: u64 = 24 * 3600;
+/// From this width the stats' class table has a median column.
+const MEDIAN_FROM: usize = 38;
 /// The rows of the recent runs' panel (a heading, three runs, its border) that the jobs' output lines leave free.
 const RECENT_ROOM: usize = 6;
 /// The rows of a running job without its output: who, the command, what it uses.
@@ -148,6 +156,9 @@ struct View {
     jobs: HashMap<(String, u64), (u64, Instant, f64)>,
     /// Why there are no memory and CPU ceilings on this system, if there aren't (asked once).
     no_ceilings: Option<Option<String>>,
+    /// The whole history, newest first, read again only when the file changes.
+    history: Vec<Done>,
+    history_stamp: Option<(SystemTime, u64)>,
 }
 
 /// What one frame shows, read once.
@@ -208,7 +219,32 @@ impl View {
         .filter(|s| !s.is_nan())
     }
 
+    /// Reads the history again if it changed since the last frame.
+    fn load_history(&mut self, config: &Config) {
+        let stamp = gate::history_stamp(config);
+        if stamp.is_none() || stamp != self.history_stamp {
+            self.history = gate::history(config, usize::MAX);
+            self.history_stamp = stamp;
+        }
+    }
+
     fn draw(&mut self, config: &Config, tick: usize, cols: usize, rows: usize) -> Frame {
+        self.load_history(config);
+        // Taken out for the frame, so the panels can borrow the view.
+        let history = std::mem::take(&mut self.history);
+        let f = self.draw_with(config, tick, cols, rows, &history);
+        self.history = history;
+        f
+    }
+
+    fn draw_with(
+        &mut self,
+        config: &Config,
+        tick: usize,
+        cols: usize,
+        rows: usize,
+        history: &[Done],
+    ) -> Frame {
         let mut f = Frame::new(cols, rows);
         let slots: Vec<(Class, Vec<Option<Entry>>)> = CLASSES
             .iter()
@@ -233,11 +269,12 @@ impl View {
             low,
         };
         let now = gate::now();
-        let history = gate::history(config, rows);
         let failed = history
             .iter()
-            .filter(|d| d.code != 0 && now.saturating_sub(d.ended) <= FAILED_WITHIN)
+            .take_while(|d| now.saturating_sub(d.ended) <= FAILED_WITHIN)
+            .filter(|d| d.code != 0)
             .count();
+        let stats = Stats::of(history, now.saturating_sub(STATS_WITHIN));
 
         // Header: the gate at a glance on the left, the limits in force and the clock on the right.
         let margin = 2;
@@ -299,13 +336,14 @@ impl View {
             let side_w = sidebar_width(cols);
             let w = inner - side_w - 2;
             let side = Area::new(margin + w + 2, top, side_w, height);
-            self.sidebar(&mut f, config, &state, side);
+            self.sidebar(&mut f, config, &state, &stats, history, side);
             Area::new(margin, top, w, height)
         } else {
             let used = self.machine_across(
                 &mut f,
                 config,
                 &state,
+                &stats,
                 Area::new(margin, top, inner, height),
             );
             Area::new(
@@ -460,8 +498,16 @@ impl View {
         f
     }
 
-    /// The sidebar: the machine's memory and CPU with their history, the line, then the limits.
-    fn sidebar(&mut self, f: &mut Frame, config: &Config, state: &State, a: Area) {
+    /// The sidebar: the machine's memory and CPU with their history, the line, the stats, then the limits.
+    fn sidebar(
+        &mut self,
+        f: &mut Frame,
+        config: &Config,
+        state: &State,
+        stats: &Stats,
+        history: &[Done],
+        a: Area,
+    ) {
         let w = a.w - 4;
         let bottom = a.y + a.h;
         let used = state.total.saturating_sub(state.free);
@@ -541,6 +587,32 @@ impl View {
             y += h + 1;
         }
 
+        // The last 24 hours, as much as fits: the busy graph and the classes first.
+        if bottom.saturating_sub(y) >= 4 {
+            let now = gate::now();
+            // The jobs running now count towards the graph's newest columns too.
+            let running = state.slots.iter().flat_map(|(_, s)| s.iter().flatten());
+            let spans = history
+                .iter()
+                .map(|d| (d.ended.saturating_sub(d.ran.as_secs()), d.ended))
+                .chain(running.map(|e| (e.since, now)));
+            let slots: usize = state
+                .slots
+                .iter()
+                .filter(|(c, _)| matches!(c, Class::Build | Class::Gpu))
+                .map(|(_, s)| s.len())
+                .sum();
+            let load = busy(spans, now, STATS_WITHIN, w, slots);
+            let rows: Rows = stats_rows(stats, &load, slots, w)
+                .into_iter()
+                .map(|r| (r, PANEL))
+                .collect();
+            let h = (rows.len() + 2).min(bottom - y);
+            let status = vec![(ink(MUTED), "last 24 h".to_string())];
+            f.panel(Area::new(a.x, y, a.w, h), "stats", &status, VIOLET, &rows);
+            y += h + 1;
+        }
+
         // The limits, last: they rarely change.
         if bottom.saturating_sub(y) >= 3 {
             let rows: Rows = self
@@ -586,9 +658,16 @@ impl View {
         limits
     }
 
-    /// The machine across the top, for narrower terminals: memory and CPU with their history, and the limits on
-    /// one row. Says how many rows it took.
-    fn machine_across(&mut self, f: &mut Frame, config: &Config, state: &State, a: Area) -> usize {
+    /// The machine across the top, for narrower terminals: memory and CPU with their history, the limits and the
+    /// last 24 hours each on one row. Says how many rows it took.
+    fn machine_across(
+        &mut self,
+        f: &mut Frame,
+        config: &Config,
+        state: &State,
+        stats: &Stats,
+        a: Area,
+    ) -> usize {
         let w = a.w - 4;
         let used = state.total.saturating_sub(state.free);
         let frac = used as f64 / state.total.max(1) as f64;
@@ -641,6 +720,7 @@ impl View {
         let mut l = Line::new(w);
         l.push(ink(MUTED), &limits.join(" · "));
         rows.push(l.done());
+        rows.push(stats_row(stats, w));
 
         let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
         let status = vec![(ink(MUTED), format!("{threads} threads"))];
@@ -955,6 +1035,275 @@ fn recent_row(d: &Done, now: u64, cols: &RecentColumns, width: usize) -> Spans {
         l.push(ink(color), &format!("{text:<w$}  ", w = cols.note));
     }
     l.push(ink(TEXT), &clip(&d.command, width.saturating_sub(l.width)));
+    l.done()
+}
+
+/// One class's figures in the stats.
+#[derive(Debug, PartialEq)]
+struct ClassStats {
+    name: String,
+    runs: usize,
+    failed: usize,
+    avg: Duration,
+    median: Duration,
+    /// The average wait, runs that didn't wait counting as none.
+    wait: Duration,
+}
+
+/// The runs in the history since some time, summed up.
+#[derive(Debug, Default, PartialEq)]
+struct Stats {
+    runs: usize,
+    failed: usize,
+    /// Each class that ran, in the order of `CLASSES`, any other name after them.
+    classes: Vec<ClassStats>,
+    /// How many runs waited at all, and the longest wait.
+    waited: usize,
+    longest_wait: Duration,
+    /// The longest run: its time, class and checkout.
+    longest: Option<(Duration, String, String)>,
+    /// The most memory one run took, and its checkout.
+    heaviest: Option<(u64, String)>,
+    /// The checkout whose runs took longest altogether, and how long.
+    busiest: Option<(String, Duration)>,
+}
+
+impl Stats {
+    /// The runs that ended after `since` (Unix seconds).
+    fn of(history: &[Done], since: u64) -> Stats {
+        let runs: Vec<&Done> = history.iter().filter(|d| d.ended > since).collect();
+        let mut names: Vec<&str> = CLASSES.iter().map(|c| c.name()).collect();
+        for d in &runs {
+            if !names.contains(&d.class.as_str()) {
+                names.push(&d.class);
+            }
+        }
+        let classes = names
+            .into_iter()
+            .filter_map(|name| {
+                let mine: Vec<&&Done> = runs.iter().filter(|d| d.class == name).collect();
+                let n = mine.len();
+                let mut ran: Vec<Duration> = mine.iter().map(|d| d.ran).collect();
+                ran.sort();
+                let median = match n {
+                    0 => return None,
+                    _ if n % 2 == 1 => ran[n / 2],
+                    _ => (ran[n / 2 - 1] + ran[n / 2]) / 2,
+                };
+                Some(ClassStats {
+                    name: name.to_string(),
+                    runs: n,
+                    failed: mine.iter().filter(|d| d.code != 0).count(),
+                    avg: ran.iter().sum::<Duration>() / n as u32,
+                    median,
+                    wait: mine.iter().map(|d| d.waited).sum::<Duration>() / n as u32,
+                })
+            })
+            .collect();
+        let mut by_place: HashMap<&str, Duration> = HashMap::new();
+        for d in &runs {
+            *by_place.entry(&d.place).or_default() += d.ran;
+        }
+        Stats {
+            runs: runs.len(),
+            failed: runs.iter().filter(|d| d.code != 0).count(),
+            classes,
+            waited: runs.iter().filter(|d| d.waited.as_secs() >= 1).count(),
+            longest_wait: runs.iter().map(|d| d.waited).max().unwrap_or_default(),
+            longest: runs
+                .iter()
+                .max_by_key(|d| d.ran)
+                .map(|d| (d.ran, d.class.clone(), d.place.clone())),
+            heaviest: runs
+                .iter()
+                .filter(|d| d.peak > 0)
+                .max_by_key(|d| d.peak)
+                .map(|d| (d.peak, d.place.clone())),
+            busiest: by_place
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
+                .map(|(place, time)| (place.to_string(), time)),
+        }
+    }
+}
+
+/// How busy the build and GPU slots were over the last `within` seconds, in `n` columns, oldest first: each
+/// column's job time over what `slots` slots hold in it. `spans` are the jobs' (start, end) in Unix seconds; a
+/// column above 1 had `now` or `solo` runs beside full slots.
+fn busy(
+    spans: impl Iterator<Item = (u64, u64)>,
+    now: u64,
+    within: u64,
+    n: usize,
+    slots: usize,
+) -> VecDeque<f64> {
+    let mut load = vec![0.0; n];
+    let start = now.saturating_sub(within);
+    let step = within as f64 / n.max(1) as f64;
+    for (from, to) in spans {
+        let (from, to) = (from.max(start), to.min(now));
+        if to <= from {
+            continue;
+        }
+        // Where the job starts and ends, in columns.
+        let a = (from - start) as f64 / step;
+        let b = (to - start) as f64 / step;
+        for (i, cell) in load
+            .iter_mut()
+            .enumerate()
+            .take((b.ceil() as usize).min(n))
+            .skip(a.floor() as usize)
+        {
+            *cell += ((i + 1) as f64).min(b) - (i as f64).max(a);
+        }
+    }
+    load.into_iter().map(|v| v / slots.max(1) as f64).collect()
+}
+
+/// A share of runs as a percentage: `0%`, `<1%`, `41%`.
+fn percent(part: usize, of: usize) -> String {
+    let p = (part * 100) as f64 / of.max(1) as f64;
+    if part > 0 && p < 0.5 {
+        "<1%".to_string()
+    } else {
+        format!("{p:.0}%")
+    }
+}
+
+/// The stats panel's rows, most telling first so a short panel cuts the rest: the runs and failures, how busy
+/// the slots were (`load`, from `busy`), each class's runs, run time, wait and failures, then the longest run and
+/// wait, the most memory and the busiest checkout.
+fn stats_rows(stats: &Stats, load: &VecDeque<f64>, slots: usize, width: usize) -> Vec<Spans> {
+    let mut rows = Vec::new();
+    let mut l = Line::new(width);
+    if stats.runs == 0 {
+        l.push(ink(MUTED), "no runs yet");
+    } else {
+        l.push(bold(TEXT), &format!("{} runs", stats.runs));
+        l.push(ink(MUTED), "   ");
+        if stats.failed > 0 {
+            l.push(
+                ink(RED),
+                &format!(
+                    "{} failed ({})",
+                    stats.failed,
+                    percent(stats.failed, stats.runs)
+                ),
+            );
+        } else {
+            l.push(ink(GREEN), "none failed");
+        }
+    }
+    rows.push(l.done());
+    rows.push(Spans::new());
+
+    let at_once = load.iter().sum::<f64>() / load.len().max(1) as f64 * slots as f64;
+    let mut l = Line::new(width);
+    l.push(ink(MUTED), "slots in use");
+    l.right(ink(TEXT), &format!("{at_once:.1} of {slots} on average"));
+    rows.push(l.done());
+    rows.extend(graph(load, width, JOB_LEVELS));
+    let mut l = Line::new(width);
+    l.push(ink(MUTED), "24 h ago");
+    l.right(ink(MUTED), "now");
+    rows.push(l.done());
+    if stats.runs == 0 {
+        return rows;
+    }
+    rows.push(Spans::new());
+
+    // A table of the classes.
+    let median = width >= MEDIAN_FROM;
+    let mut heading = format!("{:<6}{:>5}{:>7}", "class", "runs", "avg");
+    if median {
+        heading += &format!("{:>7}", "median");
+    }
+    heading += &format!("{:>7}{:>6}", "wait", "fail");
+    let mut l = Line::new(width);
+    l.push(ink(MUTED), &heading);
+    rows.push(l.done());
+    for c in &stats.classes {
+        let mut l = Line::new(width);
+        l.push(ink(CYAN), &format!("{:<6}", clip(&c.name, 5)));
+        l.push(ink(TEXT), &format!("{:>5}", c.runs));
+        l.push(bold(TEXT), &format!("{:>7}", gate::duration(c.avg)));
+        if median {
+            l.push(ink(TEXT), &format!("{:>7}", gate::duration(c.median)));
+        }
+        let wait = if c.wait.as_secs() >= 60 { AMBER } else { MUTED };
+        l.push(ink(wait), &format!("{:>7}", gate::duration(c.wait)));
+        let fail = if c.failed > 0 { RED } else { MUTED };
+        l.push(ink(fail), &format!("{:>6}", percent(c.failed, c.runs)));
+        rows.push(l.done());
+    }
+    rows.push(Spans::new());
+
+    // The extremes.
+    let room = width.saturating_sub(12);
+    let mut facts: Vec<(&str, String)> = Vec::new();
+    if stats.waited > 0 {
+        facts.push((
+            "waited",
+            format!(
+                "{} runs, up to {}",
+                stats.waited,
+                gate::duration(stats.longest_wait)
+            ),
+        ));
+    } else {
+        facts.push(("waited", "no run waited".to_string()));
+    }
+    if let Some((ran, class, place)) = &stats.longest {
+        facts.push((
+            "longest",
+            format!("{} {class} {place}", gate::duration(*ran)),
+        ));
+    }
+    if let Some((peak, place)) = &stats.heaviest {
+        facts.push(("most memory", format!("{} {place}", gate::size(*peak))));
+    }
+    if let Some((place, time)) = &stats.busiest {
+        facts.push(("busiest", format!("{} {place}", gate::duration(*time))));
+    }
+    for (key, value) in facts {
+        let mut l = Line::new(width);
+        l.push(ink(MUTED), &format!("{key:<12}"));
+        l.push(ink(TEXT), &clip(&value, room));
+        rows.push(l.done());
+    }
+    rows
+}
+
+/// The stats on one row, for narrower terminals: the runs and failures, the waits, each class's average run time.
+fn stats_row(stats: &Stats, width: usize) -> Spans {
+    let mut l = Line::new(width);
+    l.push(ink(MUTED), "last 24 h  ");
+    if stats.runs == 0 {
+        l.push(ink(MUTED), "no runs yet");
+        return l.done();
+    }
+    l.push(ink(TEXT), &format!("{} runs", stats.runs));
+    if stats.failed > 0 {
+        l.push(ink(MUTED), " · ");
+        l.push(
+            ink(RED),
+            &format!("{} failed", percent(stats.failed, stats.runs)),
+        );
+    }
+    if stats.waited > 0 {
+        l.push(
+            ink(MUTED),
+            &format!(
+                " · {} waited, up to {}",
+                stats.waited,
+                gate::duration(stats.longest_wait)
+            ),
+        );
+    }
+    for c in &stats.classes {
+        l.push(ink(MUTED), &format!(" · {} avg ", c.name));
+        l.push(ink(TEXT), &gate::duration(c.avg));
+    }
     l.done()
 }
 
@@ -1406,6 +1755,118 @@ mod tests {
         assert!(!narrow.class && !narrow.peak, "{narrow:?}");
         let middle = RecentColumns::fit(&runs, 100);
         assert!(!middle.class && middle.peak, "{middle:?}");
+    }
+
+    fn run(
+        ended: u64,
+        class: &str,
+        place: &str,
+        ran: u64,
+        waited: u64,
+        peak: u64,
+        code: i32,
+    ) -> Done {
+        Done {
+            ended,
+            class: class.into(),
+            place: place.into(),
+            command: "cargo build".into(),
+            ran: Duration::from_secs(ran),
+            waited: Duration::from_secs(waited),
+            peak,
+            code,
+        }
+    }
+
+    fn sample() -> Vec<Done> {
+        vec![
+            run(5_000, "gpu", "hub", 30, 0, 6 << 30, 0),
+            run(4_900, "build", "hub", 600, 90, 9 << 30, 101),
+            run(4_800, "build", "fgate", 20, 0, 300 << 20, 0),
+            run(4_700, "build", "fgate", 40, 30, 400 << 20, 0),
+            run(4_600, "now", "fgate", 2, 0, 0, 0),
+            // Before the window.
+            run(100, "build", "old", 9_000, 900, 30 << 30, 1),
+        ]
+    }
+
+    #[test]
+    fn stats_sum_up_the_runs_in_the_window() {
+        let s = Stats::of(&sample(), 1_000);
+        assert_eq!((s.runs, s.failed, s.waited), (5, 1, 2));
+        assert_eq!(s.longest_wait, Duration::from_secs(90));
+        assert_eq!(
+            s.longest,
+            Some((Duration::from_secs(600), "build".into(), "hub".into()))
+        );
+        assert_eq!(s.heaviest, Some((9 << 30, "hub".into())));
+        assert_eq!(s.busiest, Some(("hub".into(), Duration::from_secs(630))));
+        let names: Vec<&str> = s.classes.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["build", "gpu", "now"]);
+        let build = &s.classes[0];
+        assert_eq!((build.runs, build.failed), (3, 1));
+        assert_eq!(build.avg, Duration::from_secs(220));
+        assert_eq!(build.median, Duration::from_secs(40));
+        assert_eq!(build.wait, Duration::from_secs(40));
+        // An even count's median is the middle two's average.
+        let two = [
+            run(10, "solo", "x", 10, 0, 0, 0),
+            run(9, "solo", "x", 30, 0, 0, 0),
+        ];
+        assert_eq!(
+            Stats::of(&two, 0).classes[0].median,
+            Duration::from_secs(20)
+        );
+        assert_eq!(Stats::of(&[], 0), Stats::default());
+    }
+
+    #[test]
+    fn busy_spreads_each_job_over_the_columns_it_ran_in() {
+        // Four columns of 100 s; two slots.
+        let load = busy(
+            [(50, 150), (100, 400), (350, 500)].into_iter(),
+            400,
+            400,
+            4,
+            2,
+        );
+        assert_eq!(Vec::from(load), [0.25, 0.75, 0.5, 0.75]);
+        // Jobs outside the window count only for their part in it.
+        let load = busy([(0, 1_000)].into_iter(), 1_000, 400, 2, 1);
+        assert_eq!(Vec::from(load), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn stats_rows_fit_and_cut_the_median_when_narrow() {
+        let s = Stats::of(&sample(), 1_000);
+        let load: VecDeque<f64> = vec![0.5; 50].into();
+        for width in [34, 38, 50] {
+            let rows: Vec<String> = stats_rows(&s, &load, 7, width).iter().map(shown).collect();
+            for row in &rows {
+                assert!(width_of(row) <= width, "{width}: {row}");
+            }
+            assert_eq!(rows[0], "5 runs   1 failed (20%)");
+            assert!(rows[2].ends_with("3.5 of 7 on average"), "{}", rows[2]);
+            let heading = rows.iter().find(|r| r.starts_with("class")).unwrap();
+            assert_eq!(
+                heading.contains("median"),
+                width >= MEDIAN_FROM,
+                "{heading}"
+            );
+            let build = rows.iter().find(|r| r.starts_with("build")).unwrap();
+            assert_eq!(at(build, "33%"), at(heading, "fail") + 1, "{build}");
+            assert!(rows.iter().any(|r| r == "waited      2 runs, up to 1m30s"));
+            assert!(rows.iter().any(|r| r == "most memory 9.0 GB hub"));
+            assert!(rows.iter().any(|r| r == "busiest     10m30s hub"));
+        }
+        let none = stats_rows(&Stats::default(), &load, 7, 34);
+        assert_eq!(shown(&none[0]), "no runs yet");
+        assert_eq!(none.len(), 6);
+        let row = shown(&stats_row(&s, 200));
+        assert_eq!(
+            row,
+            "last 24 h  5 runs · 20% failed · 2 waited, up to 1m30s · build avg 3m40s · gpu avg 30s · now avg 2s"
+        );
     }
 
     #[test]

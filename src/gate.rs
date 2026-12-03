@@ -383,19 +383,30 @@ fn history_path(config: &Config) -> PathBuf {
     config.dir.join("history.log")
 }
 
-/// Adds a finished command to the history (tab-separated, newest last), kept to its last few hundred lines.
+/// The history keeps at least this many runs, a day's worth on a busy machine for `fgate watch`'s stats: past
+/// `HISTORY_BYTES` it is cut back to them.
+const HISTORY_KEEP: usize = 4000;
+const HISTORY_BYTES: u64 = 1 << 20;
+
+/// Adds a finished command to the history (tab-separated, newest last), kept to its last few thousand lines.
 pub fn record(config: &Config, done: &Done) {
     let path = history_path(config);
     let line = done.line() + "\n";
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = file.write_all(line.as_bytes());
     }
-    if fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+    if fs::metadata(&path).is_ok_and(|m| m.len() > HISTORY_BYTES) {
         let text = fs::read_to_string(&path).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
-        let keep = lines[lines.len().saturating_sub(300)..].join("\n") + "\n";
+        let keep = lines[lines.len().saturating_sub(HISTORY_KEEP)..].join("\n") + "\n";
         let _ = fs::write(&path, keep);
     }
+}
+
+/// When the history last changed and how long it is, so a reader can tell it needn't read it again.
+pub fn history_stamp(config: &Config) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(history_path(config)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// The last `n` finished commands, newest first.
