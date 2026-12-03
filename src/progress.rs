@@ -158,6 +158,8 @@ pub struct Progress {
     /// Seconds from the command's start at which it began to compile, and to test.
     pub compiling_from: Option<u32>,
     pub testing_from: Option<u32>,
+    /// The command did not end by itself: it was ended from `fgate watch`.
+    pub stopped: bool,
 }
 
 impl Progress {
@@ -203,6 +205,9 @@ impl Progress {
             if n > 0 {
                 map.insert(key.into(), n.into());
             }
+        }
+        if self.stopped {
+            map.insert("k".into(), true.into());
         }
         if whole {
             if !self.newest.is_empty() {
@@ -260,6 +265,7 @@ impl Progress {
             step,
             compiling_from: n("cf"),
             testing_from: n("tf"),
+            stopped: value["k"].as_bool().unwrap_or(false),
         }
     }
 }

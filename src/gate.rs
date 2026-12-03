@@ -234,10 +234,45 @@ fn others_running(config: &Config) -> Vec<(Class, String)> {
         .collect()
 }
 
+/// Where `fgate watch` leaves its request for an fgate to end its command or to leave the line: a file named after
+/// that fgate's process and since when it holds its slot or waits, so a request never reaches a later one. Older
+/// fgates do not look there.
+fn end_path(config: &Config, pid: u32, since: u64) -> PathBuf {
+    config.dir.join("end").join(format!("{pid}-{since}"))
+}
+
+/// Asks the fgate `pid`, which holds a slot or waits since `since`, to end. Says whether the request was left.
+pub fn ask_to_end(config: &Config, pid: u32, since: u64) -> bool {
+    let path = end_path(config, pid, since);
+    path.parent()
+        .is_some_and(|dir| fs::create_dir_all(dir).is_ok())
+        && fs::write(&path, "").is_ok()
+}
+
+/// Whether this fgate, holding a slot or waiting since `since`, is asked to end.
+pub fn asked_to_end(config: &Config, since: u64) -> bool {
+    end_path(config, std::process::id(), since).exists()
+}
+
+/// Takes a request back, or clears one that was answered.
+pub fn forget_end(config: &Config, pid: u32, since: u64) {
+    let _ = fs::remove_file(end_path(config, pid, since));
+}
+
+/// The start of what `describe` wrote: since when.
+fn since_of(text: &str) -> u64 {
+    text.lines()
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 /// A slot this process holds; dropping it (or ending) frees it.
 pub struct Held {
     file: Option<File>,
     pub index: usize,
+    /// Since when, as the slot says it (Unix seconds).
+    pub since: u64,
     path: PathBuf,
     /// Where the usage line starts, just after what the holder wrote.
     usage_at: u64,
@@ -433,6 +468,8 @@ pub fn history(config: &Config, n: usize) -> Vec<Done> {
 struct Ticket {
     file: Option<File>,
     path: PathBuf,
+    /// Since when, as the ticket says it (Unix seconds).
+    since: u64,
 }
 
 impl Drop for Ticket {
@@ -465,7 +502,11 @@ fn take_ticket(config: &Config, class: Class, line: &str, lock: Option<&Path>) -
         write(&mut f, &text);
         f
     });
-    Ticket { file, path }
+    Ticket {
+        file,
+        path,
+        since: since_of(&text),
+    }
 }
 
 /// The target lock a waiter needs, from its ticket.
@@ -567,6 +608,12 @@ pub fn acquire(
             read = (changed, Instant::now());
         }
         let config = fresh.as_ref().unwrap_or(config);
+        if asked_to_end(config, ticket.since) {
+            eprintln!("fgate: taken out of the line from fgate watch");
+            forget_end(config, std::process::id(), ticket.since);
+            drop(ticket);
+            std::process::exit(130);
+        }
         let waiting = line_up(config, class);
         let me = waiting.iter().position(|(p, _)| *p == ticket.path);
         let place = me.unwrap_or(0);
@@ -697,6 +744,7 @@ pub fn acquire(
                         let held = Held {
                             file: Some(file),
                             index,
+                            since: since_of(&text),
                             path: slot_path(config, class, index),
                             usage_at: text.len() as u64,
                             handed_back: (class == Class::Solo).then(|| handed_back_path(config)),
@@ -875,5 +923,26 @@ mod tests {
                 .is_empty()
         );
         assert!(Done::parse("1\tbuild\thub").is_none());
+    }
+
+    #[test]
+    fn a_request_to_end_reaches_only_the_fgate_it_names() {
+        let dir = std::env::temp_dir().join(format!("fgate-end-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = Config::defaults(dir.clone());
+        let me = std::process::id();
+        assert!(!asked_to_end(&config, 77));
+        // Another process, or this one since another time: not this one.
+        assert!(ask_to_end(&config, me + 1, 77) && ask_to_end(&config, me, 78));
+        assert!(!asked_to_end(&config, 77));
+        assert!(ask_to_end(&config, me, 77));
+        assert!(asked_to_end(&config, 77));
+        forget_end(&config, me, 77);
+        assert!(!asked_to_end(&config, 77) && asked_to_end(&config, 78));
+        // What a holder and a waiter write says since when, which the request names.
+        assert_eq!(since_of("1700000000\n42\nhub\ncargo test"), 1_700_000_000);
+        assert!(now() - since_of(&describe("cargo test")) <= 1);
+        assert_eq!(since_of(""), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

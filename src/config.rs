@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Config {
     pub dir: PathBuf,
     /// Builds and test runs at once.

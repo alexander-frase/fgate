@@ -52,6 +52,8 @@ const FLASH: Duration = Duration::from_secs(5);
 const PAGE: isize = 10;
 /// How far one turn of the wheel scrolls a list.
 const WHEEL: usize = 3;
+/// An fgate that has not ended this long after it was asked to cannot hear the request: it is an older version.
+const UNHEARD: Duration = Duration::from_secs(8);
 
 /// Own screen, no cursor, a window title; and back.
 const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b]0;fgate watch\x07";
@@ -323,6 +325,15 @@ impl Snapshot {
     }
 }
 
+/// A job to end or a waiter to take out of its line, as the question before it names them.
+struct Ending {
+    pid: u32,
+    since: u64,
+    place: String,
+    command: String,
+    waiter: bool,
+}
+
 /// What the view has seen of one running job.
 #[derive(Default)]
 struct Samples {
@@ -374,6 +385,10 @@ struct View {
     filtering: Option<String>,
     /// The job, waiter or run opened from the overview or the history.
     open: Option<Detail>,
+    /// The question on show before a job is ended or a waiter taken out of its line.
+    confirm: Option<Ending>,
+    /// The fgates asked to end, by process and since when they hold their slot or wait, and when they were asked.
+    asked: Vec<(u32, u64, Instant)>,
     /// The keys are on show.
     help: bool,
     /// What a click meant in the frame drawn last.
@@ -479,6 +494,7 @@ impl View {
         if let Some(open) = &mut self.open {
             open.refresh(snap);
         }
+        self.follow_requests(snap);
     }
 
     /// Reads the history again if it changed since the last frame.
@@ -525,6 +541,7 @@ impl View {
             },
         };
         self.history = history;
+        self.confirm_box(&mut f);
         if self.help {
             self.keys_box(&mut f);
         }
@@ -544,6 +561,14 @@ impl View {
                 }
                 let inside = |a: &Area| x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h;
                 let target = self.hits.iter().rev().find(|(a, _)| inside(a));
+                if self.confirm.is_some() {
+                    // An answer, or a click beside the question, which leaves things as they are.
+                    match target.map(|(_, t)| t.clone()) {
+                        Some(Target::Key(key @ Key::Char('y' | 'n'))) => self.key(key, snap),
+                        _ => self.confirm = None,
+                    }
+                    return;
+                }
                 match target.map(|(_, t)| t.clone()) {
                     Some(Target::Key(key)) => self.key(key, snap),
                     // A click selects; a click on what is selected opens it.
@@ -553,7 +578,7 @@ impl View {
                 }
             }
             Event::Wheel { x, y, up } => {
-                if self.help {
+                if self.help || self.confirm.is_some() {
                     return;
                 }
                 if let Some(open) = &mut self.open {
@@ -596,12 +621,20 @@ impl View {
             self.quit = key == Key::Char('q');
             return;
         }
+        if let Some(ending) = self.confirm.take() {
+            // Only y ends it; any other key leaves things as they are.
+            if key == Key::Char('y') {
+                self.end(ending, snap);
+            }
+            return;
+        }
         if let Some(open) = &mut self.open {
             // While a search is typed, every character is part of it.
             let typing = open.typing();
             match key {
                 Key::Char('?') if !typing => self.help = true,
                 Key::Char('m') if !typing => self.toggle_mouse(),
+                Key::Char('x') if !typing => self.ask(snap),
                 // Another view: this one closes for it.
                 Key::Char(c) if !typing && TABS.iter().any(|(key, _, _)| *key == c) => {
                     self.close();
@@ -645,6 +678,7 @@ impl View {
             Key::Home => self.step(snap, isize::MIN),
             Key::End => self.step(snap, isize::MAX),
             Key::Enter => self.enter(snap),
+            Key::Char('x') => self.ask(snap),
             Key::Esc => self.selected = None,
             Key::Char('?') => self.help = true,
             Key::Char('m') => self.toggle_mouse(),
@@ -676,6 +710,166 @@ impl View {
                 .into_iter()
                 .map(|c| Target::Place(c.place))
                 .collect(),
+        }
+    }
+
+    /// Asks whether to end what is opened or selected: a running job, or a place in line.
+    fn ask(&mut self, snap: &Snapshot) {
+        let target = match &self.open {
+            Some(open) => Some(open.target()),
+            None => self.selected.clone(),
+        };
+        let found = match &target {
+            Some(Target::Job { class, slot, pid }) => snap
+                .slots
+                .iter()
+                .find(|(c, _)| c == class)
+                .and_then(|(_, holders)| holders.get(*slot)?.as_ref())
+                .filter(|e| e.pid == *pid)
+                .map(|e| (e, false)),
+            Some(Target::Waiter { pid, since }) => snap
+                .waiting
+                .iter()
+                .find(|(_, e)| e.pid == *pid && e.since == *since)
+                .map(|(_, e)| (e, true)),
+            Some(Target::Run(_)) => {
+                return self.say("a finished run has nothing left to end");
+            }
+            _ => None,
+        };
+        match found {
+            Some((e, waiter)) => {
+                self.confirm = Some(Ending {
+                    pid: e.pid,
+                    since: e.since,
+                    place: e.place.clone(),
+                    command: e.command.clone(),
+                    waiter,
+                });
+            }
+            None => {
+                self.say("select a running job or a waiter first, with ↑↓ or a click: x ends it")
+            }
+        }
+    }
+
+    /// Leaves the request that was confirmed for the fgate it is for.
+    fn end(&mut self, ending: Ending, snap: &Snapshot) {
+        if !gate::ask_to_end(&snap.config, ending.pid, ending.since) {
+            return self.say("could not leave the request in fgate's folder: nothing was ended");
+        }
+        self.say(&if ending.waiter {
+            format!("asked {}'s fgate to leave the line", ending.place)
+        } else {
+            format!("asked {}'s fgate to end its command", ending.place)
+        });
+        self.asked.push((ending.pid, ending.since, Instant::now()));
+    }
+
+    /// Whether the fgate `e` was asked to end, and has not yet.
+    fn ending(&self, e: &Entry) -> bool {
+        self.asked
+            .iter()
+            .any(|(pid, since, _)| *pid == e.pid && *since == e.since)
+    }
+
+    /// Looks what became of the requests: one that was answered is done with; one that was not, after a while,
+    /// went to an fgate that cannot hear it, and is taken back.
+    fn follow_requests(&mut self, snap: &Snapshot) {
+        let live = |pid: u32, since: u64| {
+            let holders = snap.slots.iter().flat_map(|(_, h)| h.iter().flatten());
+            let mut all = holders.chain(snap.waiting.iter().map(|(_, e)| e));
+            all.find(|e| e.pid == pid && e.since == since)
+                .map(|e| e.place.clone())
+        };
+        let mut unheard = None;
+        self.asked
+            .retain(|(pid, since, at)| match live(*pid, *since) {
+                None => false,
+                Some(place) if at.elapsed() >= UNHEARD => {
+                    gate::forget_end(&snap.config, *pid, *since);
+                    unheard = Some(place);
+                    false
+                }
+                Some(_) => true,
+            });
+        if let Some(place) = unheard {
+            self.say(&format!(
+                "{place}'s fgate did not answer: it is an older version, which cannot be ended from here"
+            ));
+        }
+    }
+
+    /// The question before something is ended, in a box over the middle of the frame.
+    fn confirm_box(&self, f: &mut Frame) {
+        let Some(ending) = &self.confirm else {
+            return;
+        };
+        let w = (f.w.saturating_sub(8)).min(86);
+        let inner = w.saturating_sub(4);
+        let mut rows = Rows::new();
+        let mut l = Line::new(inner);
+        l.push(bold(CYAN), &ending.place);
+        l.push(
+            ink(MUTED),
+            if ending.waiter {
+                " waits in line with"
+            } else {
+                " runs"
+            },
+        );
+        rows.push((l.done(), PANEL));
+        for piece in detail::wrapped(&ending.command, inner).into_iter().take(3) {
+            rows.push((vec![(ink(TEXT), piece)], PANEL));
+        }
+        rows.push((Spans::new(), PANEL));
+        let mut l = Line::new(inner);
+        l.push(
+            ink(MUTED),
+            if ending.waiter {
+                "Its fgate leaves the line and ends, as if interrupted."
+            } else {
+                "Its fgate ends the command and everything it started, and records the run."
+            },
+        );
+        rows.push((l.done(), PANEL));
+        rows.push((Spans::new(), PANEL));
+        let mut l = Line::new(inner);
+        let mut caps = Vec::new();
+        let answers = [
+            (
+                "y",
+                Key::Char('y'),
+                if ending.waiter {
+                    "take it out"
+                } else {
+                    "end it"
+                },
+            ),
+            ("n", Key::Char('n'), "leave it"),
+        ];
+        for (cap, key, what) in answers {
+            let from = l.width;
+            l.push(KEYCAP, &format!(" {cap} "));
+            l.push(ink(MUTED), &format!(" {what}"));
+            caps.push((from, l.width - from, key));
+            l.push(ink(MUTED), "     ");
+        }
+        let answer_row = rows.len();
+        rows.push((l.done(), PANEL));
+        let h = (rows.len() + 2).min(f.h.saturating_sub(2));
+        let area = Area::new((f.w - w) / 2, (f.h - h) / 2, w, h);
+        let title = if ending.waiter {
+            "take it out of the line?"
+        } else {
+            "end this job?"
+        };
+        f.panel(area, title, &[], RED, &rows);
+        if answer_row + 2 < h {
+            for (x, w, key) in caps {
+                let at = Area::new(area.x + 2 + x, area.y + 1 + answer_row, w, 1);
+                f.hit(at, Target::Key(key));
+            }
         }
     }
 
@@ -812,6 +1006,10 @@ impl View {
                 "ten at a time; Home and End, the first and the last",
             ),
             ("Enter", "open what is selected: its facts and its output"),
+            (
+                "x",
+                "end the selected job, or take the selected waiter out of the line (it asks first)",
+            ),
             ("Esc", "select nothing"),
         ];
         let opened: &[(&str, &str)] = &[
@@ -827,6 +1025,10 @@ impl View {
             ),
             ("w", "long lines in full, or cut at the edge"),
             ("← →", "the job or run before and after this one"),
+            (
+                "x",
+                "end this job, or take this waiter out of the line (it asks first)",
+            ),
             ("Esc  Backspace  q", "back to the overview"),
         ];
         let always: &[(&str, &str)] = &[
@@ -1587,5 +1789,96 @@ mod tests {
         view.draw(&snap, 0, 150, 40);
         view.handle(Event::Click { x: 30, y }, &snap);
         assert_eq!((view.tab, view.filter.as_str()), (Tab::History, "Smelter"));
+    }
+
+    #[test]
+    fn x_asks_first_and_y_leaves_the_request_for_that_fgate_alone() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "end");
+        let asked = |snap: &Snapshot, pid: u32, since: u64| {
+            snap.config
+                .dir
+                .join("end")
+                .join(format!("{pid}-{since}"))
+                .exists()
+        };
+        // Nothing selected, or a finished run: nothing to end.
+        press(&mut view, &snap, &[Key::Char('x')]);
+        assert!(view.confirm.is_none());
+        assert!(shows(&mut view, &snap).contains("select a running job or a waiter first"));
+        press(&mut view, &snap, &[Key::End, Key::Char('x')]);
+        assert!(shows(&mut view, &snap).contains("a finished run has nothing left to end"));
+
+        // A job: the question names it; any key but y leaves it running.
+        press(&mut view, &snap, &[Key::Home, Key::Char('x')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        let text = f.text();
+        assert!(
+            text.contains("╭─ end this job? ─") && text.contains("geothermal runs"),
+            "{text}"
+        );
+        assert!(text.contains("cargo test --workspace") && text.contains(" y  end it"));
+        press(&mut view, &snap, &[Key::Char('q')]);
+        let since = snap.slots[0].1[0].as_ref().unwrap().since;
+        assert!(view.confirm.is_none() && !view.quit && !asked(&snap, 11, since));
+        // The footer offers x while a job is selected; a click beside the question leaves things too.
+        let f = view.draw(&snap, 0, 150, 40);
+        let x = at(&f.row(38), " x ");
+        view.handle(Event::Click { x: x + 1, y: 38 }, &snap);
+        assert!(view.confirm.is_some());
+        view.draw(&snap, 0, 150, 40);
+        view.handle(Event::Click { x: 3, y: 3 }, &snap);
+        assert!(view.confirm.is_none() && !asked(&snap, 11, since));
+
+        // y, typed or clicked, asks its fgate, and the job's card says so until it is gone.
+        press(&mut view, &snap, &[Key::Char('x')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, " y  end it");
+        let x = at(&f.row(y), " y ");
+        view.handle(Event::Click { x: x + 1, y }, &snap);
+        assert!(view.confirm.is_none() && asked(&snap, 11, since));
+        assert!(!asked(&snap, 12, since) && !asked(&snap, 11, since + 1));
+        let f = view.draw(&snap, 0, 150, 40);
+        assert!(
+            f.text()
+                .contains("asked geothermal's fgate to end its command")
+        );
+        assert!(
+            f.row(row_with(&f, "geothermal  ")).contains("ending…"),
+            "{}",
+            f.text()
+        );
+        assert!(!f.row(row_with(&f, "smelter  ")).contains("ending…"));
+        snap.slots[0].1[0] = None;
+        view.follow_requests(&snap);
+        assert!(view.asked.is_empty());
+
+        // A waiter, from its opened view; and an fgate that does not answer is an older one: the request goes.
+        press(
+            &mut view,
+            &snap,
+            &[Key::Home, Key::Down, Key::Enter, Key::Char('x')],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("╭─ take it out of the line? ─") && text.contains("spaceport waits"),
+            "{text}"
+        );
+        press(&mut view, &snap, &[Key::Char('y')]);
+        let waits = snap.waiting[0].1.since;
+        assert!(asked(&snap, 13, waits));
+        assert!(shows(&mut view, &snap).contains("asked spaceport's fgate to leave the line"));
+        view.follow_requests(&snap);
+        assert_eq!(view.asked.len(), 1);
+        if let Some(long_ago) = Instant::now().checked_sub(UNHEARD) {
+            view.asked[0].2 = long_ago;
+            view.follow_requests(&snap);
+            assert!(view.asked.is_empty() && !asked(&snap, 13, waits));
+            assert!(
+                shows(&mut view, &snap)
+                    .contains("spaceport's fgate did not answer: it is an older version")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
     }
 }

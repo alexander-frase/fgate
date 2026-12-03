@@ -437,7 +437,10 @@ impl Detail {
                         let quiet = snap.outputs[class_index(snap, class)][slot]
                             .as_ref()
                             .map_or(Duration::ZERO, |k| k.quiet);
-                        if quiet >= QUIET {
+                        if view.ending(e) {
+                            l.push(ink(MUTED), " · ");
+                            l.push(bold(RED), "asked to end");
+                        } else if quiet >= QUIET {
                             l.push(ink(MUTED), " · ");
                             l.push(
                                 ink(AMBER),
@@ -675,6 +678,9 @@ impl Detail {
         ];
         if !self.search.is_empty() {
             keys.push(("n", Key::Char('n'), "next match"));
+        }
+        if !self.ended && !matches!(self.subject, Subject::Run(_)) {
+            keys.push(("x", Key::Char('x'), "end"));
         }
         keys.extend([
             ("w", Key::Char('w'), "wrap"),

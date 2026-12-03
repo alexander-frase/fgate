@@ -17,6 +17,9 @@ use crate::watch::input::{Event, Parser};
 /// The running command's process group, for the signal handler (0: none).
 static GROUP: AtomicI32 = AtomicI32::new(0);
 
+/// How long a command asked to end has to do so, in tenths of a second.
+const END_GRACE_TENTHS: u32 = 50;
+
 pub struct Job {
     /// The command's process group (its first process's id), once started.
     group: AtomicI32,
@@ -124,6 +127,28 @@ impl Job {
                 libc::signal(libc::SIGTTOU, libc::SIG_DFL);
             }
         }
+    }
+
+    /// Ends the command and everything it started: asks its process group to end (SIGTERM), and ends what is
+    /// still there a few seconds later (SIGKILL).
+    pub fn end(&self) {
+        let group = self.group.load(Ordering::SeqCst);
+        if group <= 0 {
+            return;
+        }
+        // SAFETY: plain signals to the command's own process group.
+        unsafe { libc::kill(-group, libc::SIGTERM) };
+        for _ in 0..END_GRACE_TENTHS {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Gone, or already ended by `finish`.
+            // SAFETY: signal 0 only asks whether the group is there.
+            let gone = unsafe { libc::kill(-group, 0) } != 0;
+            if gone || self.group.load(Ordering::SeqCst) != group {
+                return;
+            }
+        }
+        // SAFETY: as above.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
     }
 
     /// The most memory the command's processes held together at once, in bytes, as far as fgate saw.

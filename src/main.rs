@@ -28,6 +28,7 @@ mod sys;
 mod watch;
 
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -232,6 +233,26 @@ fn run(class: gate::Class, command: &[String]) -> ! {
             }
         });
     }
+    // Ends the command when `fgate watch` asks for it; the run is recorded as any other.
+    let stopped = Arc::new(AtomicBool::new(false));
+    if let Some(job) = job.clone() {
+        let (held, stopped, config) = (held.clone(), stopped.clone(), config.clone());
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let since = match held.lock().as_deref() {
+                    Ok(Some(held)) => held.since,
+                    _ => break,
+                };
+                if gate::asked_to_end(&config, since) {
+                    eprintln!("fgate: asked from fgate watch to end this command: ending it");
+                    stopped.store(true, Ordering::SeqCst);
+                    job.end();
+                    break;
+                }
+            }
+        });
+    }
     // A solo run hands the machine back after solo_minutes, so one that hangs can't hold up every agent.
     if solo && config.solo_minutes > 0 {
         let held = held.clone();
@@ -266,7 +287,16 @@ fn run(class: gate::Class, command: &[String]) -> ! {
     let peak = job.as_deref().map(sys::Job::peak_memory).unwrap_or(0);
     let exit_code = status.as_ref().map_or(127, code);
     let hit = job.as_deref().is_some_and(|job| job.hit_ceiling(exit_code));
-    let mut summary = format!("fgate: done in {}", gate::duration(ran));
+    let stopped = stopped.load(Ordering::SeqCst);
+    let mut summary = format!(
+        "fgate: {} {}",
+        if stopped {
+            "ended from fgate watch after"
+        } else {
+            "done in"
+        },
+        gate::duration(ran)
+    );
     if peak > 0 {
         summary += &format!(", peak memory {}", gate::size(peak));
     }
@@ -289,7 +319,11 @@ fn run(class: gate::Class, command: &[String]) -> ! {
     // Before the slot goes to the next build, which may clean these executables away.
     after(&config, command, shared.as_ref(), &status);
     drop(lock);
-    let done = gate::Done {
+    let since = held
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().map(|h| h.since));
+    let mut done = gate::Done {
         ended: gate::now(),
         class: class.name().into(),
         place: gate::here(),
@@ -303,6 +337,7 @@ fn run(class: gate::Class, command: &[String]) -> ! {
             .map(|capture| capture.progress())
             .unwrap_or_default(),
     };
+    done.summary.stopped = stopped;
     // Also before the slot is given back, so `fgate peek` finds the run once the slot is free.
     if let Some(capture) = capture {
         capture.finish(&done);
@@ -312,6 +347,9 @@ fn run(class: gate::Class, command: &[String]) -> ! {
         held.take();
     }
     gate::record(&config, &done);
+    if let Some(since) = since {
+        gate::forget_end(&config, std::process::id(), since);
+    }
     // Ends what the command left running. On Windows that happens when fgate exits with the job still open
     // (closing it first would end fgate too, and replace the command's exit code).
     if let Some(job) = &job {

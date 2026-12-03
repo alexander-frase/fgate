@@ -26,14 +26,15 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    JobObjectBasicProcessIdList, JobObjectCpuRateControlInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetSystemTimes,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentProcessId, GetSystemTimes,
+    OpenProcess, PROCESS_TERMINATE, TerminateProcess,
 };
 
 use super::Usage;
@@ -196,6 +197,52 @@ impl Job {
                 usage.memory = memory.job_memory;
             }
             usage
+        }
+    }
+}
+
+/// `JOBOBJECT_BASIC_PROCESS_ID_LIST` with room for more than the one process id windows-sys gives it.
+#[repr(C)]
+struct ProcessIds {
+    assigned: u32,
+    listed: u32,
+    ids: [usize; 1024],
+}
+
+impl Job {
+    /// Ends the command and everything it started, but not fgate, which is in the job too and goes on to record
+    /// the run: every other process of the job is ended, again and again until none is left (one may have started
+    /// another in between).
+    pub fn end(&self) {
+        // SAFETY: the list is plain data, sized as the call is told; each process handle is opened and closed here.
+        unsafe {
+            let me = GetCurrentProcessId();
+            for _ in 0..50 {
+                let mut list: ProcessIds = std::mem::zeroed();
+                // With more processes than fit it fails, and still lists those that do.
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicProcessIdList,
+                    (&raw mut list).cast(),
+                    size_of::<ProcessIds>() as u32,
+                    std::ptr::null_mut(),
+                );
+                let listed = (list.listed as usize).min(list.ids.len());
+                let others = list.ids[..listed].iter().filter(|&&id| id as u32 != me);
+                let mut any = false;
+                for &id in others {
+                    any = true;
+                    let process = OpenProcess(PROCESS_TERMINATE, 0, id as u32);
+                    if !process.is_null() {
+                        TerminateProcess(process, 1);
+                        CloseHandle(process);
+                    }
+                }
+                if !any {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
     }
 }

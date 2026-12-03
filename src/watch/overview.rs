@@ -127,17 +127,19 @@ impl View {
 
         self.header(&mut f, snap, tick, history);
 
-        self.footer(
-            &mut f,
-            config,
-            &[
-                ("↑↓", Key::Down, "select"),
-                ("Enter", Key::Enter, "open"),
-                ("?", Key::Char('?'), "keys"),
-                ("q", Key::Char('q'), "close"),
-            ],
-            None,
-        );
+        // x shows while something that can be ended is selected.
+        let mut keys = vec![("↑↓", Key::Down, "select"), ("Enter", Key::Enter, "open")];
+        if matches!(
+            self.selected,
+            Some(Target::Job { .. } | Target::Waiter { .. })
+        ) {
+            keys.push(("x", Key::Char('x'), "end"));
+        }
+        keys.extend([
+            ("?", Key::Char('?'), "keys"),
+            ("q", Key::Char('q'), "close"),
+        ]);
+        self.footer(&mut f, config, &keys, None);
 
         // The body, between them.
         let top = 3;
@@ -213,6 +215,7 @@ impl View {
                     usual: usual(history, e),
                     progress: kept[i].as_ref().map(|k| &k.progress),
                     quiet: kept[i].as_ref().map_or(Duration::ZERO, |k| k.quiet),
+                    ending: self.ending(e),
                 };
                 let ceiling = snap.ceiling(*class);
                 let share = self.job_share(e);
@@ -685,6 +688,8 @@ pub(super) struct Said<'a> {
     pub(super) progress: Option<&'a Progress>,
     /// For how long it has written nothing.
     pub(super) quiet: Duration,
+    /// It was asked to end from here, and has not yet.
+    pub(super) ending: bool,
 }
 
 /// How long the command of `e` usually takes: the median of its newest runs that went well, in the same checkout
@@ -843,7 +848,9 @@ pub(super) fn holder_rows(
     if let Some(usual) = said.usual {
         against_usual(&mut l, e.age(), usual);
     }
-    if said.quiet >= QUIET {
+    if said.ending {
+        l.push(bold(RED), "  ending…");
+    } else if said.quiet >= QUIET {
         l.push(
             ink(AMBER),
             &format!("  quiet {}", gate::duration(said.quiet)),
@@ -998,10 +1005,12 @@ impl RecentColumns {
     }
 }
 
-/// A run's result to show: when it failed, what failed if its output told (`1 of 809 failed`, `2 errors`), else its
-/// exit code; how long it waited when that was long enough to say.
+/// A run's result to show: that it was ended from `fgate watch`; when it failed, what failed if its output told
+/// (`1 of 809 failed`, `2 errors`), else its exit code; how long it waited when that was long enough to say.
 pub(super) fn note(d: &Done) -> (String, Rgb) {
-    if d.code != 0 {
+    if d.summary.stopped {
+        ("ended from watch".to_string(), AMBER)
+    } else if d.code != 0 {
         let what = d.summary.trouble();
         (what.unwrap_or_else(|| format!("exit {}", d.code)), RED)
     } else if d.waited.as_secs() >= 1 {
