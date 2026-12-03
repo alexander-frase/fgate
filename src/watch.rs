@@ -1,6 +1,8 @@
-//! `fgate watch`: a live view of the gate in the terminal. Who holds each slot, what its job uses and its newest
-//! lines of output (`watch_lines`), who waits, the machine's memory and CPU, and the last commands that ran. It only
-//! reads what the gate keeps on disk, so it can be started and stopped at any time without touching anyone's place.
+//! `fgate watch`: a live view of the gate in the terminal. Who holds each slot, what its job uses, how far its
+//! build or its tests are and its newest lines of output (`watch_lines`), who waits, the machine's memory and CPU,
+//! and the last commands that ran. It reads what the gate keeps on disk, so it can be started and stopped at any
+//! time without touching anyone's place; it writes there only when asked to: a request for an fgate to end
+//! (`gate::ask_to_end`), and changed settings (`Config::store`).
 //!
 //! The screen is drawn as panels on a dark background, under a header that sums up the gate in a few chips (how
 //! many run and wait, free memory, recent failures). From `WIDE` columns the jobs and the recent runs fill a column
@@ -14,8 +16,11 @@
 //!
 //! When its input is a terminal, the view takes keys and the mouse (`input`): the arrows or a click select a job, a
 //! waiter or a finished run, and Enter or a second click opens it (`detail`): its facts, and its output to scroll
-//! and search through. What the gate holds is read four times a second (`Snapshot`), as before; a key draws the
-//! view again at once from what was read last.
+//! and search through; `x` ends a job or takes a waiter out of the line, after asking. The header names the other
+//! views: every run of the history and the checkouts of the last day (`history`), and the settings to change in
+//! place (`settings`). What the gate holds is read four times a second (`Snapshot`), as before; a key draws the
+//! view again at once from what was read last. `fgate watch --frame [keys]` prints one frame as text after the
+//! keys named, for tests.
 
 mod detail;
 mod history;
