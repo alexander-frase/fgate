@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::gate::{self, CLASSES, Class, Done, Entry};
+use crate::progress::{Progress, Reader};
 use crate::sys::{self, QUIT};
 
 /// Lines kept while a command runs.
@@ -97,6 +98,10 @@ pub struct Tail {
     changed: bool,
     /// Where every complete line goes too, when the whole output is kept.
     log: Option<LogFile>,
+    /// What the lines say of how far the command is, and when it started, to say when it began to compile and to
+    /// test.
+    reader: Reader,
+    started: Option<Instant>,
 }
 
 impl Tail {
@@ -111,6 +116,8 @@ impl Tail {
             if let Some(log) = &mut self.log {
                 log.line(&line);
             }
+            let secs = self.started.map_or(0, |at| at.elapsed().as_secs() as u32);
+            self.reader.line(&line, secs);
             self.lines.push_back(line);
             self.total += 1;
             while self.lines.len() > KEEP_LINES {
@@ -129,7 +136,14 @@ impl Tail {
     /// The kept file's text, with at most `last` complete lines.
     fn text(&self, last: usize) -> String {
         let keep = self.lines.len().min(last);
-        let mut text = format!("{HEADER} {} {} {keep}\n", std::process::id(), self.total);
+        // After the four numbers older fgates read, what the output said so far, on the same line.
+        let said = self.reader.progress.json(true);
+        let mut text = format!(
+            "{HEADER} {} {} {keep}{}{said}\n",
+            std::process::id(),
+            self.total,
+            if said.is_empty() { "" } else { " " }
+        );
         for line in self.lines.iter().skip(self.lines.len() - keep) {
             text += line;
             text.push('\n');
@@ -199,6 +213,7 @@ fn clean(line: &str) -> String {
 }
 
 /// A kept file, read back.
+#[derive(Default)]
 pub struct Kept {
     /// The fgate that wrote it.
     pub pid: u32,
@@ -208,18 +223,24 @@ pub struct Kept {
     pub lines: Vec<String>,
     /// Lines still in progress.
     pub current: Vec<String>,
+    /// What the output said of how far the command is; empty from an fgate that does not read it.
+    pub progress: Progress,
+    /// How long ago the file was written last: for that long the command has written nothing. Zero when read from
+    /// a text alone.
+    pub quiet: Duration,
 }
 
 impl Kept {
     fn parse(text: &str) -> Option<Kept> {
         let mut lines = text.lines();
-        let mut header = lines.next()?.split(' ');
+        let mut header = lines.next()?.splitn(5, ' ');
         if header.next()? != HEADER {
             return None;
         }
         let pid = header.next()?.parse().ok()?;
         let total = header.next()?.parse().ok()?;
         let complete: usize = header.next()?.parse().ok()?;
+        let progress = header.next().map(Progress::parse).unwrap_or_default();
         let all: Vec<String> = lines.map(str::to_string).collect();
         let complete = complete.min(all.len());
         Some(Kept {
@@ -227,6 +248,8 @@ impl Kept {
             total,
             current: all[complete..].to_vec(),
             lines: all[..complete].to_vec(),
+            progress,
+            quiet: Duration::ZERO,
         })
     }
 
@@ -356,8 +379,16 @@ fn replace(path: &Path, text: &str) {
 
 /// What the holder of a slot keeps of its output, if it keeps any.
 pub fn kept(config: &Config, class: Class, slot: usize, holder: &Entry) -> Option<Kept> {
-    let text = fs::read_to_string(slot_file(config, class, slot)).ok()?;
-    Kept::parse(&text).filter(|k| k.pid == holder.pid)
+    let path = slot_file(config, class, slot);
+    let text = fs::read_to_string(&path).ok()?;
+    let mut kept = Kept::parse(&text).filter(|k| k.pid == holder.pid)?;
+    // The file is written again only when the output changed.
+    kept.quiet = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .unwrap_or_default();
+    Some(kept)
 }
 
 /// A gated command's output being kept.
@@ -420,6 +451,7 @@ impl Capture {
         let (tail, path, stop) = (self.tail.clone(), self.path.clone(), self.stop.clone());
         if let Ok(mut t) = self.tail.lock() {
             t.log = LogFile::create(&log_beside(&path), LOG_BYTES);
+            t.started = Some(Instant::now());
         }
         // Written at once, so `peek` and `watch` know the output is kept, then whenever it changed.
         replace(&path, &Tail::default().text(0));
@@ -450,6 +482,14 @@ impl Capture {
         while self.pumps.iter().any(|p| !p.is_finished()) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// What the output has said so far of how far the command is: its counts go into the run's history line.
+    pub fn progress(&self) -> Progress {
+        self.tail
+            .lock()
+            .map(|t| t.reader.progress.clone())
+            .unwrap_or_default()
     }
 
     /// Keeps the run's last lines with how it ended, and clears the slot's file. Before the slot is given back, so
@@ -992,6 +1032,7 @@ mod tests {
                 waited: Duration::ZERO,
                 peak: 0,
                 code: 101,
+                summary: Default::default(),
             };
             let name = format!("{ended:012}-1.txt");
             replace(
@@ -1084,6 +1125,7 @@ mod tests {
             waited: Duration::ZERO,
             peak: 0,
             code: 0,
+            summary: Default::default(),
         };
         let runs = capture.runs.clone();
         capture.finish(&done);
@@ -1130,6 +1172,7 @@ mod tests {
                 waited: Duration::ZERO,
                 peak: 0,
                 code: 0,
+                summary: Default::default(),
             };
             replace(
                 &dir.join(run_name(ms, pid)),
@@ -1138,5 +1181,34 @@ mod tests {
         }
         assert_eq!(runs_in(&dir)[0].done.command, "newer");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_kept_file_says_how_far_the_command_is_after_what_older_fgates_read() {
+        let mut t = Tail::default();
+        t.feed(
+            0,
+            b"running 2 tests\ntest a ... ok\ntest b - should panic ... FAILED\n",
+        );
+        let text = t.text(2);
+        // An older fgate takes the first four fields of the first line, split at spaces, and no more.
+        let header = text.lines().next().unwrap();
+        let old: Vec<&str> = header.split(' ').take(4).collect();
+        assert_eq!(old, [HEADER, &std::process::id().to_string(), "3", "2"]);
+        let k = Kept::parse(&text).unwrap();
+        assert_eq!((k.total, k.lines.len()), (3, 2));
+        assert_eq!(
+            (k.progress.tests, k.progress.passed, k.progress.failed),
+            (2, 1, 1)
+        );
+        assert_eq!(k.progress.failed_names, ["b - should panic"]);
+        assert_eq!(k.progress.marks, ".F");
+        // And an older fgate's file, which says nothing of it, reads as before.
+        let k = Kept::parse("fgate-output 7 1 1\nline\n").unwrap();
+        assert!(k.progress.is_empty() && k.lines == ["line"]);
+        // Output that says nothing leaves the first line as it was.
+        t = Tail::default();
+        t.feed(1, b"hello\n");
+        assert_eq!(t.text(0), format!("{HEADER} {} 1 0\n", std::process::id()));
     }
 }

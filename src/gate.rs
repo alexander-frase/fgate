@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
+use crate::progress::Progress;
 use crate::switch::{self, Take, TargetLock};
 use crate::sys::{try_lock, unlock};
 
@@ -270,6 +271,7 @@ impl Held {
 }
 
 /// A slot holder or waiter, as `fgate watch` shows it.
+#[derive(Clone)]
 pub struct Entry {
     /// Since when it holds the slot or waits (Unix seconds).
     pub since: u64,
@@ -344,14 +346,19 @@ pub struct Done {
     pub waited: Duration,
     pub peak: u64,
     pub code: i32,
+    /// What its output said, in counts: tests run and failed, errors, warnings. Empty when its output was not
+    /// kept or said nothing of the kind, and for runs of an fgate that did not read it.
+    pub summary: Progress,
 }
 
 impl Done {
-    /// One tab-separated line, as the history keeps it (without the line end).
+    /// One tab-separated line, as the history keeps it (without the line end): eight fields, and a ninth with the
+    /// summary when there is one. Older fgates read the first eight.
     pub fn line(&self) -> String {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let summary = self.summary.json(false);
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{summary}",
             self.ended,
             self.class,
             clean(&self.place),
@@ -359,7 +366,8 @@ impl Done {
             self.ran.as_secs(),
             self.waited.as_secs(),
             self.peak,
-            self.code
+            self.code,
+            if summary.is_empty() { "" } else { "\t" }
         )
     }
 
@@ -377,6 +385,10 @@ impl Done {
             waited: Duration::from_secs(f[5].parse().ok()?),
             peak: f[6].parse().ok()?,
             code: f[7].parse().ok()?,
+            summary: f
+                .get(8)
+                .map(|json| Progress::parse(json))
+                .unwrap_or_default(),
         })
     }
 }
@@ -814,5 +826,54 @@ mod tests {
         // its place at the front for when the folder is free.
         let ahead = |me: usize| held[..me].iter().filter(|h| !**h).count();
         assert_eq!((ahead(1), ahead(2), ahead(6)), (0, 1, 3));
+    }
+
+    #[test]
+    fn a_history_line_has_a_ninth_field_only_when_the_output_said_something() {
+        let mut done = Done {
+            ended: 1_700_000_000,
+            class: "build".into(),
+            place: "hub".into(),
+            command: "cargo test\t--workspace".into(),
+            ran: Duration::from_secs(68),
+            waited: Duration::from_secs(5),
+            peak: 1 << 30,
+            code: 101,
+            summary: Progress::default(),
+        };
+        // As every fgate before wrote it, and still reads it.
+        let plain = "1700000000\tbuild\thub\tcargo test --workspace\t68\t5\t1073741824\t101";
+        assert_eq!(done.line(), plain);
+        let back = Done::parse(plain).unwrap();
+        assert!(back.summary.is_empty() && back.line() == plain);
+
+        done.summary = Progress {
+            tests: 809,
+            passed: 803,
+            failed: 1,
+            ignored: 5,
+            warnings: 2,
+            failed_names: vec!["only the counts go into the history".into()],
+            ..Progress::default()
+        };
+        let line = done.line();
+        assert_eq!(
+            line,
+            format!("{plain}\t{{\"f\":1,\"i\":5,\"p\":803,\"t\":809,\"w\":2}}")
+        );
+        // An older fgate reads the first eight fields of it.
+        let old: Vec<&str> = line.split('\t').collect();
+        assert_eq!((old.len(), old[7]), (9, "101"));
+        let back = Done::parse(&line).unwrap();
+        assert_eq!(back.summary.trouble().as_deref(), Some("1 of 809 failed"));
+        assert_eq!(back.line(), line);
+        // A ninth field that is not understood counts as nothing said.
+        assert!(
+            Done::parse(&format!("{plain}\tlater"))
+                .unwrap()
+                .summary
+                .is_empty()
+        );
+        assert!(Done::parse("1\tbuild\thub").is_none());
     }
 }

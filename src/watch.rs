@@ -822,6 +822,7 @@ mod tests {
             waited: Duration::ZERO,
             peak: 1 << 30,
             code,
+            summary: Default::default(),
         }
     }
 
@@ -1167,6 +1168,7 @@ mod tests {
             total: 50,
             lines: lines[40..50].to_vec(),
             current: vec!["Building [=====>   ] 12/80".into()],
+            ..Default::default()
         });
         press(&mut view, &snap, &[Key::Down, Key::Enter]);
         let text = shows(&mut view, &snap);
@@ -1194,6 +1196,7 @@ mod tests {
             waited: Duration::from_secs(4),
             peak: 3 << 30,
             code: 101,
+            summary: Default::default(),
         };
         output::keep_run(&snap.config, &run, 11, &lines, true);
         snap.slots[0].1[0] = None;
@@ -1230,6 +1233,7 @@ mod tests {
             total: 250,
             lines: vec!["line 247".into(), "line 248".into(), "line 249".into()],
             current: Vec::new(),
+            ..Default::default()
         });
         press(&mut view, &snap, &[Key::Down, Key::Down, Key::Enter]);
         let text = shows(&mut view, &snap);

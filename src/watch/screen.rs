@@ -268,6 +268,18 @@ impl Line {
         }
     }
 
+    /// A thin line `cells` wide, filled to `frac` in one colour. Anything above nothing shows at least one cell.
+    pub(super) fn bar(&mut self, frac: f64, cells: usize, color: Rgb) {
+        let frac = frac.clamp(0.0, 1.0);
+        let filled = if frac > 0.0 {
+            ((frac * cells as f64).round() as usize).clamp(1, cells)
+        } else {
+            0
+        };
+        self.push(ink(color), &"━".repeat(filled));
+        self.push(ink(TRACK), &"━".repeat(cells - filled));
+    }
+
     pub(super) fn done(self) -> Spans {
         self.spans
     }

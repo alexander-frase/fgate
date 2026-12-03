@@ -306,6 +306,7 @@ mod tests {
             waited: Duration::from_secs(waited),
             peak,
             code,
+            summary: Default::default(),
         }
     }
 

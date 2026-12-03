@@ -5,17 +5,26 @@
 use std::time::Duration;
 
 use super::input::Key;
-use super::overview::usage_row;
+use super::overview::{
+    Tests, against_usual, push_complaints, push_test_counts, test_cells, usage_row, usual,
+};
 use super::screen::*;
 use super::{Snapshot, Target, View, run_id};
 use crate::gate::{self, Class, Done, Entry};
 use crate::output;
-use crate::progress::{self, Kind};
+use crate::progress::{self, Kind, Progress};
 use crate::switch;
 use crate::sys as job;
 
 /// The rows the command may take, wrapped.
 const COMMAND_ROWS: usize = 3;
+/// The most rows the tests take, drawn one by one, and how many failed tests are named.
+const TEST_ROWS: usize = 3;
+const FAILED_SHOWN: usize = 3;
+/// From this many rows the tests are drawn on `TEST_ROWS` rows; in fewer, on one.
+const ROOMY: usize = 30;
+/// A job that has written nothing for this long is said to be quiet.
+const QUIET: Duration = Duration::from_secs(60);
 /// Rows above a line the view jumped to, so it is read in its place.
 const LEAD: usize = 2;
 
@@ -56,6 +65,8 @@ pub(super) struct Detail {
     ended: bool,
     /// The whole output's file, read on as it grows.
     log: Option<output::Log>,
+    /// What the output said of how far the command is, or got.
+    progress: Progress,
     /// The lines on show, and the number of the first of them, counted from the command's first.
     lines: Vec<String>,
     first: u64,
@@ -117,6 +128,7 @@ impl Detail {
             command,
             ended: false,
             log: None,
+            progress: Progress::default(),
             lines: Vec::new(),
             first: 1,
             kinds: Vec::new(),
@@ -130,7 +142,7 @@ impl Detail {
             height: 0,
         };
         if let Subject::Run(_) = subject {
-            detail.load_run(snap, history, ids);
+            detail.load_run(snap);
         }
         detail.refresh(snap);
         Some(detail)
@@ -148,17 +160,13 @@ impl Detail {
     }
 
     /// A finished run's output: whole if it is kept whole, else its last lines.
-    fn load_run(&mut self, snap: &Snapshot, history: &[Done], ids: &[u64]) {
+    fn load_run(&mut self, snap: &Snapshot) {
         let Subject::Run(id) = self.subject else {
             return;
         };
-        let Some(done) = ids.iter().position(|i| *i == id).map(|i| &history[i]) else {
-            return;
-        };
-        let line = done.line();
         let Some(run) = output::runs(&snap.config)
             .into_iter()
-            .find(|r| r.done.line() == line)
+            .find(|r| run_id(&r.done) == id)
         else {
             return;
         };
@@ -170,6 +178,7 @@ impl Detail {
         self.kinds.clear();
         self.partial.clear();
         self.first = 1;
+        self.progress = run.kept.progress.clone();
         self.log = output::Log::of_run(&run);
         if self.log.is_none() {
             self.first = run.kept.first() + 1;
@@ -215,6 +224,9 @@ impl Detail {
                     }
                     let kept = snap.outputs[class_index(snap, class)][slot].as_ref();
                     self.partial = kept.map_or(Vec::new(), |k| k.current.clone());
+                    if let Some(kept) = kept {
+                        self.progress.clone_from(&kept.progress);
+                    }
                     // Without the whole output, the last lines, as they are now.
                     if let (None, Some(kept)) = (&self.log, kept) {
                         self.first = kept.first() + 1;
@@ -407,6 +419,8 @@ impl Detail {
         for piece in wrapped(&self.command, w).into_iter().take(COMMAND_ROWS) {
             rows.push((vec![(bold(TEXT), piece)], PANEL));
         }
+        // In a short terminal the tests take one row, so the output keeps most of them.
+        let test_rows = if a.h >= ROOMY { TEST_ROWS } else { 1 };
         let (title, status) = match self.subject {
             Subject::Job {
                 class, slot, pid, ..
@@ -417,6 +431,19 @@ impl Detail {
                         let mut l = Line::new(w);
                         l.push(ink(MUTED), "running for ");
                         l.push(ink(TEXT), &gate::duration(e.age()));
+                        if let Some(usual) = usual(history, e) {
+                            against_usual(&mut l, e.age(), usual);
+                        }
+                        let quiet = snap.outputs[class_index(snap, class)][slot]
+                            .as_ref()
+                            .map_or(Duration::ZERO, |k| k.quiet);
+                        if quiet >= QUIET {
+                            l.push(ink(MUTED), " · ");
+                            l.push(
+                                ink(AMBER),
+                                &format!("has written nothing for {}", gate::duration(quiet)),
+                            );
+                        }
                         l.push(ink(MUTED), &format!(" · its fgate is process {pid}"));
                         rows.push((l.done(), PANEL));
                         rows.push((
@@ -424,6 +451,9 @@ impl Detail {
                             PANEL,
                         ));
                         if let Some(row) = view.job_graphs(e, w) {
+                            rows.push((row, PANEL));
+                        }
+                        for row in said_rows(&self.progress, e.age(), w, test_rows) {
                             rows.push((row, PANEL));
                         }
                         let age = format!("running {}", gate::duration(e.age()));
@@ -449,6 +479,15 @@ impl Detail {
             Subject::Run(id) => match ids.iter().position(|i| *i == id).map(|i| &history[i]) {
                 Some(d) => {
                     rows.push((run_facts(d, w), PANEL));
+                    // Of a run whose output is no longer kept, the history still has the counts.
+                    let said = if self.progress.is_empty() {
+                        &d.summary
+                    } else {
+                        &self.progress
+                    };
+                    for row in said_rows(said, d.ran, w, test_rows) {
+                        rows.push((row, PANEL));
+                    }
                     let ago = Duration::from_secs(gate::now().saturating_sub(d.ended));
                     let status = if d.code == 0 {
                         (ink(GREEN), format!("✓ ended {} ago", long_ago(ago)))
@@ -651,6 +690,79 @@ impl Detail {
     }
 }
 
+/// What the output said of a build and of its tests, drawn: how long each took, the tests one by one in the order
+/// they ended (or in groups, when there are more than fit on `test_rows` rows), and the first that failed by name.
+/// `elapsed` is how long the command has run, or ran.
+fn said_rows(p: &Progress, elapsed: Duration, w: usize, test_rows: usize) -> Vec<Spans> {
+    let mut rows = Vec::new();
+    let took = |from: u32, to: Option<u32>| {
+        let to = to.map_or(elapsed.as_secs(), u64::from);
+        gate::duration(Duration::from_secs(to.saturating_sub(from as u64)))
+    };
+    if p.crates > 0 || p.step.is_some() || p.errors + p.warnings > 0 {
+        let mut l = Line::new(w);
+        l.push(ink(MUTED), "build  ");
+        if let Some(from) = p.compiling_from {
+            l.push(ink(TEXT), &took(from, p.testing_from));
+        }
+        if let Some((at, of)) = p.step {
+            l.push(ink(MUTED), &format!(" · step {at} of {of}"));
+        }
+        if p.crates > 0 {
+            l.push(
+                ink(MUTED),
+                &format!(" · {}", progress::many(p.crates, "crate")),
+            );
+            if p.testing_from.is_none() {
+                l.push(ink(MUTED), ", the newest ");
+                l.push(ink(CYAN), &p.newest);
+            }
+        }
+        push_complaints(&mut l, p);
+        rows.push(l.done());
+    }
+    if p.expected() > 0 {
+        let mut l = Line::new(w);
+        l.push(ink(MUTED), "tests  ");
+        if let Some(from) = p.testing_from {
+            l.push(ink(TEXT), &took(from, None));
+            l.push(ink(MUTED), " · ");
+        }
+        push_test_counts(&mut l, p);
+        rows.push(l.done());
+        let cells = test_cells(p, w.saturating_sub(7) * test_rows);
+        for row in cells.chunks(w.saturating_sub(7).max(1)) {
+            let mut l = Line::new(w);
+            l.push(ink(MUTED), "       ");
+            for cell in row {
+                match cell {
+                    Tests::Passed => l.push(ink(blend(GREEN, PANEL, 0.25)), "●"),
+                    Tests::Failed => l.push(bold(RED), "✗"),
+                    Tests::Ignored => l.push(ink(AMBER), "●"),
+                    Tests::Ahead => l.push(ink(TRACK), "○"),
+                }
+            }
+            rows.push(l.done());
+        }
+        for name in p.failed_names.iter().take(FAILED_SHOWN) {
+            let mut l = Line::new(w);
+            l.push(bold(RED), "     ✗ ");
+            l.push(ink(TEXT), name);
+            rows.push(l.done());
+        }
+        let more = (p.failed as usize).saturating_sub(FAILED_SHOWN.min(p.failed_names.len()));
+        if more > 0 && !p.failed_names.is_empty() {
+            let mut l = Line::new(w);
+            l.push(
+                ink(MUTED),
+                &format!("       and {more} more: e goes from one to the next"),
+            );
+            rows.push(l.done());
+        }
+    }
+    rows
+}
+
 /// The holder of a slot, if it is still the fgate `pid`.
 fn holder(snap: &Snapshot, class: Class, slot: usize, pid: u32) -> Option<&Entry> {
     snap.slots[class_index(snap, class)]
@@ -817,5 +929,61 @@ mod tests {
         assert_eq!(wrapped("漢字漢", 5), ["漢字", "漢"]);
         assert_eq!(wrapped("", 5), [""]);
         assert_eq!(wrapped("ab", 0), ["a", "b"]);
+    }
+
+    #[test]
+    fn the_tests_are_drawn_one_by_one_with_the_failed_ones_named() {
+        let mut reader = progress::Reader::default();
+        reader.line("   Compiling a v0.1.0 (E:/a)", 2);
+        reader.line("warning: unused variable: `x`", 3);
+        reader.line("running 12 tests", 40);
+        for i in 0..8 {
+            let end = ["ok", "FAILED", "ignored"][(i % 4).min(2) % 3];
+            reader.line(&format!("test t{i} ... {end}"), 41);
+        }
+        let p = reader.progress;
+        let rows: Vec<String> = said_rows(&p, Duration::from_secs(100), 60, 3)
+            .iter()
+            .map(shown)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "build  38s · 1 crate · 1 warning",
+                "tests  1m00s · 8 of 12 · 2 failed · 4 ignored",
+                "       ●✗●●●✗●●○○○○",
+                "     ✗ t1",
+                "     ✗ t5",
+            ]
+        );
+        // More tests than fit are drawn in groups, on three rows at most; more failed than are named are counted.
+        let mut reader = progress::Reader::default();
+        reader.line("running 900 tests", 0);
+        for i in 0..900 {
+            reader.line(
+                &format!("test t{i} ... {}", if i < 5 { "FAILED" } else { "ok" }),
+                1,
+            );
+        }
+        let rows = said_rows(&reader.progress, Duration::from_secs(9), 47, 3);
+        let rows: Vec<String> = rows.iter().map(shown).collect();
+        assert_eq!(rows.len(), 1 + 3 + 3 + 1);
+        assert_eq!(rows[0], "tests  9s · 900 ran · 5 failed");
+        assert_eq!(rows[1], format!("       ✗{}", "●".repeat(39)));
+        assert_eq!(rows[3], format!("       {}", "●".repeat(40)));
+        assert_eq!(rows[7], "       and 2 more: e goes from one to the next");
+        let short = said_rows(&reader.progress, Duration::from_secs(9), 47, 1);
+        assert_eq!(short.len(), 1 + 1 + 3 + 1);
+        // A build alone, still at it; and output that said nothing takes no rows.
+        let mut reader = progress::Reader::default();
+        reader.line("   Compiling a v0.1.0 (E:/a)", 2);
+        reader.line("   Compiling foundry_app v0.1.0 (E:/a)", 9);
+        reader.line("error[E0308]: mismatched types", 9);
+        let rows = said_rows(&reader.progress, Duration::from_secs(30), 80, 3);
+        assert_eq!(
+            shown(&rows[0]),
+            "build  28s · 2 crates, the newest foundry_app · 1 error"
+        );
+        assert!(said_rows(&Progress::default(), Duration::ZERO, 80, 3).is_empty());
     }
 }

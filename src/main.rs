@@ -298,6 +298,10 @@ fn run(class: gate::Class, command: &[String]) -> ! {
         waited,
         peak,
         code: exit_code,
+        summary: capture
+            .as_ref()
+            .map(|capture| capture.progress())
+            .unwrap_or_default(),
     };
     // Also before the slot is given back, so `fgate peek` finds the run once the slot is free.
     if let Some(capture) = capture {

@@ -9,6 +9,7 @@ use super::stats::{Stats, busy, stats_row, stats_rows};
 use super::{HISTORY, Snapshot, Target, View};
 use crate::config::Config;
 use crate::gate::{self, Class, Done, Entry};
+use crate::progress::{self, Progress};
 use crate::sys as job;
 
 /// Rows of a panel that stand for something that can be selected: the first row, how many, and what.
@@ -31,6 +32,13 @@ const STATS_WITHIN: u64 = 24 * 3600;
 const RECENT_ROOM: usize = 6;
 /// The rows of a running job without its output: who, the command, what it uses.
 const JOB_ROWS: usize = 3;
+/// A job that has written nothing for this long is marked as quiet.
+const QUIET: Duration = Duration::from_secs(60);
+/// The usual time of a command is taken from this many of its newest runs, and said only from `USUAL_MIN` on;
+/// a job that has run `LATE` times as long is marked.
+const USUAL_FROM: usize = 9;
+const USUAL_MIN: Duration = Duration::from_secs(10);
+const LATE: f64 = 1.5;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 impl View {
@@ -136,7 +144,15 @@ impl View {
             .flatten()
             .map(|k| k.newest(config.watch_lines).len())
             .collect();
-        let mut others = RECENT_ROOM;
+        // A row more for each job whose output says how far it is.
+        let mut others = RECENT_ROOM
+            + snap
+                .outputs
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|k| progress_row(&k.progress, w).is_some())
+                .count();
         for (class, holders) in &snap.slots {
             let taken = holders.iter().filter(|h| h.is_some()).count();
             let sometimes = sometimes(*class);
@@ -167,6 +183,11 @@ impl View {
                     continue;
                 };
                 let newest = kept[i].as_ref().map_or(Vec::new(), |k| k.newest(lines));
+                let said = Said {
+                    usual: usual(history, e),
+                    progress: kept[i].as_ref().map(|k| &k.progress),
+                    quiet: kept[i].as_ref().map_or(Duration::ZERO, |k| k.quiet),
+                };
                 let ceiling = snap.ceiling(*class);
                 let share = self.job_share(e);
                 let target = Target::job(*class, i, e);
@@ -179,7 +200,7 @@ impl View {
                 };
                 stripe = !stripe;
                 let first = rows.len();
-                for row in holder_rows(e, i, tick, ceiling, share, &newest, w) {
+                for row in holder_rows(e, i, tick, ceiling, share, &newest, &said, w) {
                     rows.push((row, bg));
                 }
                 marks.push((first, rows.len() - first, target));
@@ -629,8 +650,154 @@ pub(super) fn lines_each(want: usize, has: &[usize], room: usize) -> usize {
         .unwrap_or(want.min(1))
 }
 
-/// A slot's holder: who and how long, the command, what its job uses, and its newest lines of output when kept.
-/// The figures sit next to the name; the command and the output lines take the width.
+/// What a job card shows of its job beyond the holder itself.
+#[derive(Default)]
+pub(super) struct Said<'a> {
+    /// How long earlier runs of the same command took, if any did.
+    pub(super) usual: Option<Duration>,
+    /// What its output said of how far it is.
+    pub(super) progress: Option<&'a Progress>,
+    /// For how long it has written nothing.
+    pub(super) quiet: Duration,
+}
+
+/// How long the command of `e` usually takes: the median of its newest runs that went well, in the same checkout
+/// if it ran there before, else in any. None for a command not seen before, and for one that is over at once.
+pub(super) fn usual(history: &[Done], e: &Entry) -> Option<Duration> {
+    let of = |same_place: bool| {
+        let mut ran: Vec<Duration> = history
+            .iter()
+            .filter(|d| {
+                d.code == 0 && d.command == e.command && (!same_place || d.place == e.place)
+            })
+            .take(USUAL_FROM)
+            .map(|d| d.ran)
+            .collect();
+        ran.sort();
+        ran.get(ran.len() / 2).copied()
+    };
+    of(true).or_else(|| of(false)).filter(|d| *d >= USUAL_MIN)
+}
+
+/// How a job's time compares to the usual, as pieces for a row: a bar that fills as it runs, amber once it is well
+/// past the usual, and the usual time.
+pub(super) fn against_usual(l: &mut Line, age: Duration, usual: Duration) {
+    let frac = age.as_secs_f64() / usual.as_secs_f64().max(1.0);
+    l.push(ink(MUTED), "  ");
+    l.bar(frac, 10, if frac > LATE { AMBER } else { ACCENT });
+    l.push(ink(MUTED), &format!(" of ~{}", gate::duration(usual)));
+}
+
+/// What became of the tests one cell of a drawing stands for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Tests {
+    Passed,
+    Failed,
+    Ignored,
+    /// Not run yet.
+    Ahead,
+}
+
+/// The tests of `p` in at most `cells` cells, in the order they ran: each cell stands for as many tests as the
+/// others, and is `Failed` if one of its tests failed.
+pub(super) fn test_cells(p: &Progress, cells: usize) -> Vec<Tests> {
+    let all = p.expected() as usize;
+    let (ran, marks) = (p.ran() as usize, p.marks.as_bytes());
+    let cells = cells.min(all);
+    (0..cells)
+        .map(|c| {
+            let (from, to) = (
+                c * all / cells,
+                ((c + 1) * all / cells).max(c * all / cells + 1),
+            );
+            let marked = &marks[from.min(marks.len())..to.min(marks.len())];
+            if marked.contains(&b'F') {
+                Tests::Failed
+            } else if from >= ran {
+                Tests::Ahead
+            } else if !marked.is_empty() && marked.iter().all(|m| *m == b'i') {
+                Tests::Ignored
+            } else {
+                Tests::Passed
+            }
+        })
+        .collect()
+}
+
+/// The counts of a test run in words: `412 of 809`, then what failed and what was left out.
+pub(super) fn push_test_counts(l: &mut Line, p: &Progress) {
+    let (ran, all) = (p.ran(), p.expected());
+    if ran < all {
+        l.push(ink(TEXT), &format!("{ran} of {all}"));
+    } else {
+        l.push(ink(TEXT), &format!("{all} ran"));
+    }
+    if p.failed > 0 {
+        l.push(ink(MUTED), " · ");
+        l.push(bold(RED), &format!("{} failed", p.failed));
+    }
+    if p.ignored > 0 {
+        l.push(ink(MUTED), &format!(" · {} ignored", p.ignored));
+    }
+}
+
+/// What a build said beyond its steps: errors and warnings.
+pub(super) fn push_complaints(l: &mut Line, p: &Progress) {
+    if p.errors > 0 {
+        l.push(ink(MUTED), " · ");
+        l.push(bold(RED), &progress::many(p.errors, "error"));
+    }
+    if p.warnings > 0 {
+        l.push(ink(MUTED), " · ");
+        l.push(ink(AMBER), &progress::many(p.warnings, "warning"));
+    }
+}
+
+/// How far a job is, as its output said, on one row: its tests as a bar with what failed in red, or the build's
+/// steps, or the crate cargo compiles now. None when its output said nothing of the kind.
+pub(super) fn progress_row(p: &Progress, width: usize) -> Option<Spans> {
+    let mut l = Line::new(width);
+    let cells = (width / 3).clamp(8, 40);
+    if p.expected() > 0 {
+        l.push(ink(MUTED), "  tests ");
+        for cell in test_cells(p, cells) {
+            let color = match cell {
+                Tests::Passed => GREEN,
+                Tests::Failed => RED,
+                Tests::Ignored => AMBER,
+                Tests::Ahead => TRACK,
+            };
+            l.push(ink(color), "━");
+        }
+        l.push(ink(MUTED), "  ");
+        push_test_counts(&mut l, p);
+        push_complaints(&mut l, p);
+    } else if let Some((at, of)) = p.step {
+        l.push(ink(MUTED), "  build ");
+        l.bar(at as f64 / of.max(1) as f64, cells, CYAN);
+        l.push(ink(TEXT), &format!("  {at} of {of}"));
+        push_complaints(&mut l, p);
+    } else if p.crates > 0 {
+        l.push(ink(MUTED), "  compiling ");
+        l.push(ink(CYAN), &p.newest);
+        l.push(
+            ink(MUTED),
+            &format!(" · {}", progress::many(p.crates, "crate")),
+        );
+        push_complaints(&mut l, p);
+    } else if p.errors + p.warnings > 0 {
+        l.push(ink(MUTED), "  said");
+        push_complaints(&mut l, p);
+    } else {
+        return None;
+    }
+    Some(l.done())
+}
+
+/// A slot's holder: who and how long (against how long its command usually takes, and whether it has gone
+/// quiet), the command, what its job uses, how far its output says it is, and its newest lines of output when
+/// kept. The figures sit next to the name; the command and the output lines take the width.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn holder_rows(
     e: &Entry,
     index: usize,
@@ -638,6 +805,7 @@ pub(super) fn holder_rows(
     ceiling: u64,
     share: Option<f64>,
     newest: &[&str],
+    said: &Said,
     width: usize,
 ) -> Vec<Spans> {
     let mut rows = Vec::new();
@@ -646,6 +814,15 @@ pub(super) fn holder_rows(
     l.push(ink(MUTED), &format!("slot {index}  "));
     l.push(bold(CYAN), &format!("{:<PLACE$} ", e.place));
     l.push(bold(TEXT), &gate::duration(e.age()));
+    if let Some(usual) = said.usual {
+        against_usual(&mut l, e.age(), usual);
+    }
+    if said.quiet >= QUIET {
+        l.push(
+            ink(AMBER),
+            &format!("  quiet {}", gate::duration(said.quiet)),
+        );
+    }
     rows.push(l.done());
 
     let mut l = Line::new(width);
@@ -656,6 +833,7 @@ pub(super) fn holder_rows(
     rows.push(l.done());
 
     rows.push(usage_row(e, ceiling, share, width));
+    rows.extend(said.progress.and_then(|p| progress_row(p, width)));
 
     for (i, line) in newest.iter().enumerate() {
         let mut l = Line::new(width);
@@ -793,10 +971,12 @@ impl RecentColumns {
     }
 }
 
-/// A run's result to show: its exit code when it failed, how long it waited when that was long enough to say.
+/// A run's result to show: when it failed, what failed if its output told (`1 of 809 failed`, `2 errors`), else its
+/// exit code; how long it waited when that was long enough to say.
 pub(super) fn note(d: &Done) -> (String, Rgb) {
     if d.code != 0 {
-        (format!("exit {}", d.code), RED)
+        let what = d.summary.trouble();
+        (what.unwrap_or_else(|| format!("exit {}", d.code)), RED)
     } else if d.waited.as_secs() >= 1 {
         (format!("waited {}", gate::duration(d.waited)), MUTED)
     } else {
@@ -885,6 +1065,7 @@ mod tests {
             waited: Duration::from_secs(waited),
             peak: 11 << 30,
             code,
+            summary: Default::default(),
         }
     }
 
@@ -987,6 +1168,7 @@ mod tests {
                 16 << 30,
                 Some(0.11),
                 &["Compiling bevy_render v0.15.1", " Finished", "  Running x"],
+                &Said::default(),
                 width,
             )
             .iter()
@@ -1006,7 +1188,7 @@ mod tests {
             assert_eq!(rows[4], "     Finished");
             assert_eq!(rows[5], "      Running x");
         }
-        let wide = holder_rows(&e, 0, 0, 16 << 30, None, &[], 206);
+        let wide = holder_rows(&e, 0, 0, 16 << 30, None, &[], &Said::default(), 206);
         assert_eq!(wide.len(), JOB_ROWS);
         assert_eq!(shown(&wide[1]), format!("  {LONG}"));
     }
@@ -1057,5 +1239,165 @@ mod tests {
         assert_eq!(shown(&first), " 1 build a-checkout-with-a-… 1m35s");
         assert_eq!(width_of(&shown(&second)), 34);
         assert!(shown(&second).starts_with("   python -I"));
+    }
+
+    fn progress_of(lines: &[&str]) -> Progress {
+        let mut reader = progress::Reader::default();
+        for line in lines {
+            reader.line(line, 0);
+        }
+        reader.progress
+    }
+
+    #[test]
+    fn a_job_card_draws_how_far_its_tests_or_its_build_are() {
+        let mut lines = vec!["running 80 tests".to_string()];
+        lines.extend((0..40).map(|i| {
+            let end = if i == 10 { "FAILED" } else { "ok" };
+            format!("test t{i} ... {end}")
+        }));
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let p = progress_of(&lines);
+        // 20 cells of four tests each: the third has the failed one, the second half is not run yet.
+        let cells = test_cells(&p, 20);
+        assert_eq!(cells.len(), 20);
+        assert_eq!(
+            cells[..4],
+            [Tests::Passed, Tests::Passed, Tests::Failed, Tests::Passed]
+        );
+        assert_eq!(
+            (cells[9], cells[10], cells[19]),
+            (Tests::Passed, Tests::Ahead, Tests::Ahead)
+        );
+        // Never more cells than tests.
+        assert_eq!(
+            test_cells(&progress_of(&["running 3 tests", "test a ... ignored"]), 20).len(),
+            3
+        );
+        assert_eq!(
+            test_cells(&progress_of(&["running 2 tests", "test a ... ignored"]), 9),
+            [Tests::Ignored, Tests::Ahead]
+        );
+        assert!(test_cells(&Progress::default(), 20).is_empty());
+
+        let row = progress_row(&p, 90).unwrap();
+        assert_eq!(
+            shown(&row),
+            format!("  tests {}  40 of 80 · 1 failed", "━".repeat(30))
+        );
+        let red: Vec<&str> = row
+            .iter()
+            .filter(|(i, _)| i.fg == RED)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(red, ["━", "1 failed"]);
+
+        let p = progress_of(&[
+            "   Compiling a v1",
+            "warning: unused",
+            "   Compiling foundry_app v0.1.0 (E:\\x)",
+        ]);
+        assert_eq!(
+            shown(&progress_row(&p, 90).unwrap()),
+            "  compiling foundry_app · 2 crates · 1 warning"
+        );
+        let p = progress_of(&["[12/48] Building a.o", "FAILED: a.o"]);
+        assert_eq!(
+            shown(&progress_row(&p, 48).unwrap()),
+            format!("  build {}  12 of 48 · 1 error", "━".repeat(16))
+        );
+        assert_eq!(
+            shown(&progress_row(&progress_of(&["error: no"]), 48).unwrap()),
+            "  said · 1 error"
+        );
+        assert!(progress_row(&Progress::default(), 90).is_none());
+    }
+
+    #[test]
+    fn the_usual_time_is_the_median_of_the_runs_that_went_well_here_first() {
+        let run = |place: &str, command: &str, secs: u64, code: i32| Done {
+            place: place.into(),
+            command: command.into(),
+            ran: Duration::from_secs(secs),
+            code,
+            ..done(0, 0, "")
+        };
+        let e = Entry {
+            since: gate::now() - 100,
+            pid: 1,
+            place: "hub".into(),
+            command: "cargo test".into(),
+            usage: None,
+            needs: None,
+        };
+        let history = [
+            run("hub", "cargo test", 300, 0),
+            run("hub", "cargo test", 20, 101),
+            run("hub", "cargo build", 900, 0),
+            run("rim", "cargo test", 50, 0),
+            run("hub", "cargo test", 100, 0),
+            run("hub", "cargo test", 200, 0),
+        ];
+        assert_eq!(usual(&history, &e), Some(Duration::from_secs(200)));
+        // Not run here before: as it went elsewhere. Not run at all, or over at once: nothing to say.
+        let elsewhere = Entry {
+            place: "new".into(),
+            ..e.clone()
+        };
+        assert_eq!(
+            usual(&history[3..4], &elsewhere),
+            Some(Duration::from_secs(50))
+        );
+        assert_eq!(usual(&history[1..3], &e), None);
+        assert_eq!(usual(&[run("hub", "cargo test", 2, 0)], &e), None);
+
+        // The card says so beside the time, and that the job has gone quiet.
+        let said = Said {
+            usual: Some(Duration::from_secs(200)),
+            quiet: Duration::from_secs(130),
+            ..Said::default()
+        };
+        let rows = holder_rows(&e, 0, 0, 16 << 30, None, &[], &said, 100);
+        let first = shown(&rows[0]);
+        assert!(
+            first.contains(&format!("1m40s  {} of ~3m20s  quiet 2m10s", "━".repeat(10))),
+            "{first}"
+        );
+        assert_eq!(
+            rows[0]
+                .iter()
+                .filter(|(i, _)| i.fg == ACCENT)
+                .map(|(_, t)| width_of(t))
+                .max(),
+            Some(5)
+        );
+        assert_eq!(rows.len(), JOB_ROWS);
+        let p = progress_of(&["running 2 tests", "test a ... ok"]);
+        let said = Said {
+            progress: Some(&p),
+            quiet: Duration::from_secs(59),
+            ..Said::default()
+        };
+        let rows = holder_rows(&e, 0, 0, 16 << 30, None, &["test a ... ok"], &said, 100);
+        assert_eq!(rows.len(), JOB_ROWS + 2);
+        assert_eq!(shown(&rows[3]), "  tests ━━  1 of 2");
+        assert!(!shown(&rows[0]).contains("quiet"));
+    }
+
+    #[test]
+    fn a_failed_run_says_what_failed_where_its_output_told() {
+        let mut d = done(101, 0, "cargo test");
+        assert_eq!(note(&d), ("exit 101".to_string(), RED));
+        d.summary = progress_of(&["running 809 tests", "test a ... FAILED", "test b ... ok"]);
+        assert_eq!(note(&d), ("1 of 809 failed".to_string(), RED));
+        d.summary = progress_of(&[
+            "error[E0308]: mismatched types",
+            "error: could not compile `a`",
+        ]);
+        assert_eq!(note(&d), ("1 error".to_string(), RED));
+        // A run that went well says how long it waited, as before, whatever its output said.
+        d.code = 0;
+        d.waited = Duration::from_secs(65);
+        assert_eq!(note(&d).0, "waited 1m05s");
     }
 }
