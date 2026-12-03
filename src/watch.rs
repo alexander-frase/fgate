@@ -22,6 +22,7 @@ mod history;
 pub(crate) mod input;
 mod overview;
 mod screen;
+mod settings;
 mod stats;
 
 use std::collections::{HashMap, VecDeque};
@@ -70,6 +71,8 @@ enum Target {
     Run(u64),
     /// A checkout, in the checkouts view.
     Place(String),
+    /// A setting, by its place in `config::SETTINGS`, in the settings view.
+    Setting(usize),
     /// A key shown on the screen: a click presses it.
     Key(Key),
 }
@@ -81,13 +84,15 @@ enum Tab {
     Overview,
     History,
     Checkouts,
+    Settings,
 }
 
 /// Each view with the key that shows it, and its name.
-const TABS: [(char, &str, Tab); 3] = [
+const TABS: [(char, &str, Tab); 4] = [
     ('1', "overview", Tab::Overview),
     ('2', "history", Tab::History),
     ('3', "checkouts", Tab::Checkouts),
+    ('4', "settings", Tab::Settings),
 ];
 
 impl Target {
@@ -383,6 +388,8 @@ struct View {
     failed_only: bool,
     filter: String,
     filtering: Option<String>,
+    /// The settings view: the file's values and what was changed here.
+    edits: settings::Edits,
     /// The job, waiter or run opened from the overview or the history.
     open: Option<Detail>,
     /// The question on show before a job is ended or a waiter taken out of its line.
@@ -494,6 +501,10 @@ impl View {
         if let Some(open) = &mut self.open {
             open.refresh(snap);
         }
+        // The file may have been changed elsewhere.
+        if self.tab == Tab::Settings {
+            self.edits.read(&snap.config);
+        }
         self.follow_requests(snap);
     }
 
@@ -517,6 +528,7 @@ impl View {
             None | Some(Target::Key(_)) => false,
             Some(Target::Run(id)) => self.run_ids.contains(id),
             Some(Target::Place(_)) => self.tab == Tab::Checkouts,
+            Some(Target::Setting(_)) => self.tab == Tab::Settings,
             Some(live) => snap.live().contains(live),
         };
         if !there {
@@ -538,6 +550,7 @@ impl View {
                 Tab::Overview => self.overview(snap, tick, cols, rows, &history),
                 Tab::History => self.history_view(snap, tick, cols, rows, &history),
                 Tab::Checkouts => self.checkouts_view(snap, tick, cols, rows, &history),
+                Tab::Settings => self.settings_view(snap, tick, cols, rows, &history),
             },
         };
         self.history = history;
@@ -660,6 +673,9 @@ impl View {
         if self.tab == Tab::History && self.history_key(key) {
             return;
         }
+        if self.tab == Tab::Settings && self.settings_key(key, snap) {
+            return;
+        }
         match key {
             Key::Char(c @ '1'..='9') => {
                 if let Some((_, _, tab)) = TABS.iter().find(|(key, _, _)| *key == c) {
@@ -709,6 +725,9 @@ impl View {
             Tab::Checkouts => history::checkouts(snap, &self.history, gate::now())
                 .into_iter()
                 .map(|c| Target::Place(c.place))
+                .collect(),
+            Tab::Settings => (0..crate::config::SETTINGS.len())
+                .map(Target::Setting)
                 .collect(),
         }
     }
@@ -883,6 +902,10 @@ impl View {
             self.show(Tab::History);
             return;
         }
+        if let Some(Target::Setting(_)) = self.selected {
+            self.edits.typing = Some(String::new());
+            return;
+        }
         let opened = self
             .selected
             .as_ref()
@@ -1033,8 +1056,8 @@ impl View {
         ];
         let always: &[(&str, &str)] = &[
             (
-                "1  2  3  Tab",
-                "the overview, the history, the checkouts; Tab goes round them",
+                "1  2  3  4  Tab",
+                "the overview, the history, the checkouts, the settings; Tab goes round",
             ),
             (
                 "m",
@@ -1074,11 +1097,23 @@ impl View {
             ("↑ ↓", "select a checkout"),
             ("Enter", "its runs, in the history"),
         ];
+        let settings: &[(&str, &str)] = &[
+            ("↑ ↓", "select a setting"),
+            ("← →  - +", "one less, one more"),
+            ("Enter", "type a value; Enter again sets it, Esc leaves it"),
+            ("d", "its default"),
+            (
+                "s",
+                "save what is changed into the settings file, which keeps its comments",
+            ),
+            ("Esc", "drop what is changed; then, select nothing"),
+        ];
         let first = match (&self.open, self.tab) {
             (Some(_), _) => opened,
             (None, Tab::Overview) => keys,
             (None, Tab::History) => history,
             (None, Tab::Checkouts) => checkouts,
+            (None, Tab::Settings) => settings,
         };
         let w = (f.w.saturating_sub(8)).min(96);
         let inner = w.saturating_sub(4);
@@ -1660,12 +1695,8 @@ mod tests {
             f.row(1)
         );
         let wide = view.draw(&snap, 0, 170, 40);
-        assert!(
-            wide.row(1)
-                .contains(" 1  overview   2 history    3  checkouts"),
-            "{}",
-            wide.row(1)
-        );
+        let names = " 1  overview   2 history    3  checkouts   4  settings";
+        assert!(wide.row(1).contains(names), "{}", wide.row(1));
 
         // The arrows go through the runs listed, and Enter opens one.
         press(&mut view, &snap, &[Key::Down, Key::Down]);
@@ -1724,8 +1755,12 @@ mod tests {
         press(&mut view, &snap, &[Key::Tab]);
         assert_eq!(view.tab, Tab::Checkouts);
         press(&mut view, &snap, &[Key::Tab]);
+        assert_eq!(view.tab, Tab::Settings);
+        press(&mut view, &snap, &[Key::Tab]);
         assert_eq!(view.tab, Tab::Overview);
-        press(&mut view, &snap, &[Key::BackTab, Key::Char('1')]);
+        press(&mut view, &snap, &[Key::BackTab]);
+        assert_eq!(view.tab, Tab::Settings);
+        press(&mut view, &snap, &[Key::Char('1')]);
         assert_eq!(view.tab, Tab::Overview);
         let f = view.draw(&snap, 0, 150, 40);
         let x = at(&f.row(1), " 2 ");
@@ -1879,6 +1914,145 @@ mod tests {
                     .contains("spaceport's fgate did not answer: it is an older version")
             );
         }
+        let _ = std::fs::remove_dir_all(&snap.config.dir);
+    }
+
+    #[test]
+    fn the_settings_view_changes_values_and_saves_them_into_the_file() {
+        let (mut view, mut snap) = busy();
+        in_dir(&mut snap, "settings");
+        let row = |key: &str, value: &str| format!("{key:<20}{value}");
+        press(&mut view, &snap, &[Key::Char('4')]);
+        let f = view.draw(&snap, 0, 150, 40);
+        let text = f.text();
+        assert!(
+            text.contains("╭─ settings ─") && text.contains("config.txt"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&row("build_slots", "1 ")) && text.contains(&row("cpu_percent", "40%"))
+        );
+        assert!(text.contains(&row("capture", "on")) && text.contains(&row("night_from", "23:00")));
+        // Of the limits the night has its own of, the day's count now.
+        assert!(
+            f.row(row_with(&f, "│ build_slots "))
+                .contains("● builds and test runs at once")
+        );
+        assert!(!f.row(row_with(&f, "│ night_build_slots ")).contains('●'));
+        // Nothing is selected yet: nothing to change.
+        press(&mut view, &snap, &[Key::Right]);
+        assert!(shows(&mut view, &snap).contains("select a setting first"));
+
+        // → and ← change the selected one, within what it can be; back at the file's value, nothing is changed.
+        press(&mut view, &snap, &[Key::Down, Key::Right, Key::Char('+')]);
+        let text = shows(&mut view, &snap);
+        assert!(text.contains(&row("build_slots", "3  was 1")), "{text}");
+        assert!(text.contains("1 changed, not saved yet"));
+        press(
+            &mut view,
+            &snap,
+            &[Key::Left, Key::Left, Key::Char('-'), Key::Left],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains(&row("build_slots", "1 ")) && !text.contains("not saved yet"),
+            "{text}"
+        );
+
+        // Enter types a value: digits only, and they do not change the view; more than the most is the most.
+        press(&mut view, &snap, &[Key::End, Key::Home]);
+        for _ in 0..5 {
+            press(&mut view, &snap, &[Key::Down]);
+        }
+        assert_eq!(view.selected, Some(Target::Setting(5)));
+        press(
+            &mut view,
+            &snap,
+            &[Key::Enter, Key::Char('5'), Key::Char('x'), Key::Char('2')],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(text.contains(&row("cpu_percent", "52▏ 0 to 100")), "{text}");
+        assert!(text.contains("cpu_percent = 52▏") && view.tab == Tab::Settings);
+        press(
+            &mut view,
+            &snap,
+            &[Key::Backspace, Key::Char('5'), Key::Enter],
+        );
+        assert!(shows(&mut view, &snap).contains(&row("cpu_percent", "55%  was 40%")));
+        press(
+            &mut view,
+            &snap,
+            &[
+                Key::Enter,
+                Key::Char('9'),
+                Key::Char('9'),
+                Key::Char('9'),
+                Key::Enter,
+            ],
+        );
+        assert!(shows(&mut view, &snap).contains(&row("cpu_percent", "100%  was 40%")));
+        press(&mut view, &snap, &[Key::Enter, Key::Char('7'), Key::Esc]);
+        assert!(shows(&mut view, &snap).contains(&row("cpu_percent", "100%  was 40%")));
+        // d is the default; Esc drops what is changed, and only then the selection.
+        press(&mut view, &snap, &[Key::Char('d')]);
+        assert!(!shows(&mut view, &snap).contains("not saved yet"));
+        press(
+            &mut view,
+            &snap,
+            &[Key::Right, Key::Up, Key::Left, Key::Esc],
+        );
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("dropped 2 changes") && !text.contains("not saved yet"),
+            "{text}"
+        );
+        assert_eq!(view.selected, Some(Target::Setting(4)));
+        assert!(!snap.config.file().exists());
+
+        // s writes the changes into the file, with its comments; the view then shows the file again.
+        press(&mut view, &snap, &[Key::Char('s')]);
+        assert!(shows(&mut view, &snap).contains("nothing is changed"));
+        press(&mut view, &snap, &[Key::Right, Key::Char('s')]);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains("saved jobs: commands that start from now on use it"),
+            "{text}"
+        );
+        assert!(text.contains(&row("jobs", "7 ")) && !text.contains("not saved yet"));
+        let file = std::fs::read_to_string(snap.config.file()).unwrap();
+        assert!(
+            file.contains("unless it sets its own:\njobs = 7\n# Each gated"),
+            "{file}"
+        );
+        // A change made to the file elsewhere shows at the next look; one made here stays beside it.
+        press(&mut view, &snap, &[Key::Left]);
+        std::fs::write(snap.config.file(), file.replace("mem_gb = ", "mem_gb = 1")).unwrap();
+        view.edits.read(&snap.config);
+        let text = shows(&mut view, &snap);
+        assert!(
+            text.contains(&row("jobs", "6  was 7"))
+                && text.contains(&row("night_mem_gb", "110 GB")),
+            "{text}"
+        );
+
+        // A click selects a setting, a second one types its value; Esc at last selects nothing.
+        let f = view.draw(&snap, 0, 150, 40);
+        let y = row_with(&f, "│ night_until ");
+        view.handle(Event::Click { x: 12, y }, &snap);
+        assert_eq!(view.selected, Some(Target::Setting(9)));
+        view.draw(&snap, 0, 150, 40);
+        view.handle(Event::Click { x: 12, y }, &snap);
+        assert_eq!(view.edits.typing.as_deref(), Some(""));
+        press(&mut view, &snap, &[Key::Esc, Key::Esc, Key::Esc]);
+        assert_eq!(view.selected, None);
+        // In a short terminal the list scrolls to the selected setting.
+        press(&mut view, &snap, &[Key::End]);
+        let f = view.draw(&snap, 0, 150, 16);
+        assert!(
+            f.text().contains("▌watch_lines") && !f.text().contains("build_slots  "),
+            "{}",
+            f.text()
+        );
         let _ = std::fs::remove_dir_all(&snap.config.dir);
     }
 }

@@ -120,7 +120,7 @@ impl Detail {
                 let d = &history[ids.iter().position(|i| i == id)?];
                 (Subject::Run(*id), d.place.clone(), d.command.clone())
             }
-            Target::Place(_) | Target::Key(_) => return None,
+            Target::Place(_) | Target::Setting(_) | Target::Key(_) => return None,
         };
         let mut detail = Detail {
             subject,

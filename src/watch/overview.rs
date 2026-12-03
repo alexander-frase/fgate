@@ -33,7 +33,7 @@ const RECENT_ROOM: usize = 6;
 /// The rows of a running job without its output: who, the command, what it uses.
 const JOB_ROWS: usize = 3;
 /// From this many columns the header names every view; in fewer, only the one on show.
-const ROOMY: usize = 150;
+const ROOMY: usize = 164;
 /// A job that has written nothing for this long is marked as quiet.
 const QUIET: Duration = Duration::from_secs(60);
 /// The usual time of a command is taken from this many of its newest runs, and said only from `USUAL_MIN` on;
