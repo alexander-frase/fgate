@@ -1,0 +1,1036 @@
+//! The overview: a panel for each kind of slot with its jobs, the line, the machine's memory and CPU, the stats and
+//! the limits, and the runs that ended last.
+
+use std::time::Duration;
+
+use super::screen::*;
+use super::stats::{Stats, busy, stats_row, stats_rows};
+use super::{HISTORY, State, View};
+use crate::config::Config;
+use crate::gate::{self, CLASSES, Class, Done, Entry};
+use crate::output;
+use crate::sys as job;
+
+/// The widest checkout-name column.
+const PLACE: usize = 20;
+/// From this many columns, the machine, the line and the limits go into a sidebar.
+const WIDE: usize = 122;
+/// The sidebar's width at `WIDE` columns; wider, it takes a quarter of the extra room, up to `SIDEBAR_MAX`.
+const SIDEBAR: usize = 38;
+const SIDEBAR_MAX: usize = 54;
+/// The command column of the recent runs keeps at least this much room; other columns go first.
+const COMMAND_ROOM: usize = 40;
+/// How far back the header counts failed runs.
+const FAILED_WITHIN: u64 = 600;
+/// How far back the stats look.
+const STATS_WITHIN: u64 = 24 * 3600;
+/// The rows of the recent runs' panel (a heading, three runs, its border) that the jobs' output lines leave free.
+const RECENT_ROOM: usize = 6;
+/// The rows of a running job without its output: who, the command, what it uses.
+const JOB_ROWS: usize = 3;
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+impl View {
+    pub(super) fn draw_with(
+        &mut self,
+        config: &Config,
+        tick: usize,
+        cols: usize,
+        rows: usize,
+        history: &[Done],
+    ) -> Frame {
+        let mut f = Frame::new(cols, rows);
+        let slots: Vec<(Class, Vec<Option<Entry>>)> = CLASSES
+            .iter()
+            .map(|&c| (c, gate::slots(config, c)))
+            .collect();
+        let waiting: Vec<(Class, Entry)> = CLASSES
+            .iter()
+            .flat_map(|&c| gate::line(config, c).into_iter().map(move |e| (c, e)))
+            .collect();
+        let running = slots
+            .iter()
+            .map(|(_, s)| s.iter().filter(|h| h.is_some()).count())
+            .sum::<usize>();
+        let (total, free) = job::memory();
+        let low = free < config.min_free_gb as u64 * (1 << 30);
+        let state = State {
+            held: !waiting.is_empty() && low && (config.night || running > 0),
+            slots,
+            waiting,
+            total,
+            free,
+            low,
+        };
+        let now = gate::now();
+        let failed = history
+            .iter()
+            .take_while(|d| now.saturating_sub(d.ended) <= FAILED_WITHIN)
+            .filter(|d| d.code != 0)
+            .count();
+        let stats = Stats::of(history, now.saturating_sub(STATS_WITHIN));
+
+        // Header: the gate at a glance on the left, the limits in force and the clock on the right.
+        let margin = 2;
+        let inner = cols - 2 * margin;
+        let pulse = if running > 0 && tick % 4 < 2 {
+            ACCENT
+        } else {
+            MUTED
+        };
+        let mut l = Line::new(inner);
+        l.push(ink(pulse), "◆ ");
+        l.push(bold(ACCENT), "fgate");
+        l.push(ink(TEXT), "   ");
+        for (ink, text) in summary(running, state.waiting.len(), free, low, failed) {
+            l.push(ink, &text);
+        }
+        let (h, m, s) = job::local_time();
+        let mode = if config.night {
+            (
+                NIGHT,
+                format!("● night limits until {}:00", config.night_until),
+            )
+        } else {
+            (AMBER, "● day limits".to_string())
+        };
+        l.right_many(&[
+            (ink(mode.0), &mode.1),
+            (ink(MUTED), "   "),
+            (ink(TEXT), &format!("{h:02}:{m:02}:{s:02}")),
+        ]);
+        f.spans(margin, 1, inner, &l.done());
+
+        // Footer: what else there is, the version, and where the settings are.
+        let mut l = Line::new(inner);
+        for (key, what) in [
+            ("fgate peek <name>", "follow a job's output"),
+            ("fgate status", "print it once"),
+            ("Ctrl+C", "close"),
+        ] {
+            l.push(KEYCAP, &format!(" {key} "));
+            l.push(ink(MUTED), &format!(" {what}    "));
+        }
+        let version = format!("fgate {}", env!("CARGO_PKG_VERSION"));
+        if l.width + width_of(&version) <= inner {
+            l.right(ink(MUTED), &version);
+        }
+        f.spans(margin, rows - 2, inner, &l.done());
+        let settings = format!("settings  {}", config.file().display());
+        if width_of(&settings) <= inner {
+            f.spans(margin, rows - 1, inner, &[(ink(MUTED), settings)]);
+        }
+
+        // The body, between them.
+        let top = 3;
+        let height = rows.saturating_sub(top + 3);
+        let bottom = top + height;
+        let wide = cols >= WIDE;
+        let left = if wide {
+            let side_w = sidebar_width(cols);
+            let w = inner - side_w - 2;
+            let side = Area::new(margin + w + 2, top, side_w, height);
+            self.sidebar(&mut f, config, &state, &stats, history, side);
+            Area::new(margin, top, w, height)
+        } else {
+            let used = self.machine_across(
+                &mut f,
+                config,
+                &state,
+                &stats,
+                Area::new(margin, top, inner, height),
+            );
+            Area::new(
+                margin,
+                top + used + 1,
+                inner,
+                height.saturating_sub(used + 1),
+            )
+        };
+        let w = left.w - 4;
+
+        // Each running job's newest lines, and how many of them there is room for beside everything else.
+        let outputs: Vec<Vec<Option<output::Kept>>> = state
+            .slots
+            .iter()
+            .map(|(class, holders)| {
+                let kept = |(i, e): (usize, &Option<Entry>)| {
+                    e.as_ref().and_then(|e| output::kept(config, *class, i, e))
+                };
+                holders.iter().enumerate().map(kept).collect()
+            })
+            .collect();
+        let has: Vec<usize> = outputs
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|k| k.newest(config.watch_lines).len())
+            .collect();
+        let mut others = RECENT_ROOM;
+        for (class, holders) in &state.slots {
+            let taken = holders.iter().filter(|h| h.is_some()).count();
+            let sometimes = sometimes(*class);
+            if taken > 0 || !sometimes {
+                let free = usize::from(!sometimes && taken < holders.len());
+                others += 2 + taken * JOB_ROWS + free;
+            }
+        }
+        if !wide {
+            others += 2 + state.waiting.len();
+        }
+        let lines = lines_each(config.watch_lines, &has, left.h.saturating_sub(others));
+
+        // A panel for each kind of slot (`now` and `solo` only while one runs); the line too when there is no
+        // sidebar.
+        let mut panels: Vec<(&str, Spans, Rows)> = Vec::new();
+        for ((class, holders), kept) in state.slots.iter().zip(&outputs) {
+            let taken = holders.iter().filter(|h| h.is_some()).count();
+            let sometimes = sometimes(*class);
+            if sometimes && taken == 0 {
+                continue;
+            }
+            let mut rows = Rows::new();
+            let mut stripe = false;
+            for (i, holder) in holders.iter().enumerate() {
+                let Some(e) = holder else {
+                    continue;
+                };
+                let newest = kept[i].as_ref().map_or(Vec::new(), |k| k.newest(lines));
+                let mem_gb = config.mem_gb_for(*class);
+                let ceiling = if mem_gb > 0 {
+                    mem_gb as u64 * (1 << 30)
+                } else {
+                    total
+                };
+                let share = e
+                    .usage
+                    .and_then(|u| self.job_cpu((e.place.clone(), e.since), u.cpu));
+                let bg = if stripe { STRIPE } else { PANEL };
+                stripe = !stripe;
+                for row in holder_rows(e, i, tick, ceiling, share, &newest, w) {
+                    rows.push((row, bg));
+                }
+            }
+            if !sometimes {
+                if let Some(row) = free_row(holders, w) {
+                    rows.push((row, PANEL));
+                }
+            }
+            let mut status = vec![(
+                ink(if taken > 0 { TEXT } else { MUTED }),
+                format!("{taken}/{} busy", holders.len()),
+            )];
+            if *class == Class::Solo {
+                status.push(if gate::handed_back(config) {
+                    (ink(MUTED), " · handed back, others run beside it".into())
+                } else {
+                    (
+                        ink(AMBER),
+                        " · alone on the machine, nothing else starts".into(),
+                    )
+                });
+            }
+            let waiters = state.waiting.iter().filter(|(c, _)| c == class).count();
+            if waiters > 0 {
+                status.push((ink(AMBER), format!(" · {waiters} waiting")));
+            }
+            panels.push((class.name(), status, rows));
+        }
+        if !wide {
+            let queue = state
+                .waiting
+                .iter()
+                .enumerate()
+                .map(|(n, (class, e))| (waiting_row(n, *class, e, w), PANEL))
+                .collect();
+            panels.push(("line", line_status(&state, config), queue));
+        }
+
+        // One gap row between panels when there is room to spare for the recent runs.
+        let wanted: usize = panels.iter().map(|(_, _, r)| r.len() + 2).sum();
+        let gap = usize::from(wanted + panels.len() + 6 <= left.h);
+        let mut y = left.y;
+        for (title, status, rows) in &panels {
+            let room = bottom.saturating_sub(y);
+            if room < 2 {
+                break;
+            }
+            let h = (rows.len() + 2).min(room);
+            f.panel(Area::new(left.x, y, left.w, h), title, status, ACCENT, rows);
+            y += h + gap;
+        }
+
+        // What ran last, as much as fits.
+        let room = bottom.saturating_sub(y);
+        if room >= 4 {
+            let done = &history[..history.len().min(room - 3)];
+            let cols = RecentColumns::fit(done, w);
+            let mut rows = vec![(recent_heading(&cols, w), PANEL)];
+            if done.is_empty() {
+                rows.push((vec![(ink(MUTED), "nothing yet".to_string())], PANEL));
+            }
+            for (i, d) in done.iter().enumerate() {
+                let bg = if d.code != 0 {
+                    blend(RED, PANEL, 0.12)
+                } else if i % 2 == 1 {
+                    STRIPE
+                } else {
+                    PANEL
+                };
+                rows.push((recent_row(d, now, &cols, w), bg));
+            }
+            let status = vec![(ink(MUTED), format!("{} runs", done.len()))];
+            let h = (rows.len() + 2).min(room);
+            f.panel(
+                Area::new(left.x, y, left.w, h),
+                "recent",
+                &status,
+                ACCENT,
+                &rows,
+            );
+        }
+        f
+    }
+
+    /// The sidebar: the machine's memory and CPU with their history, the line, the stats, then the limits.
+    fn sidebar(
+        &mut self,
+        f: &mut Frame,
+        config: &Config,
+        state: &State,
+        stats: &Stats,
+        history: &[Done],
+        a: Area,
+    ) {
+        let w = a.w - 4;
+        let bottom = a.y + a.h;
+        let used = state.total.saturating_sub(state.free);
+        let frac = used as f64 / state.total.max(1) as f64;
+        let cpu = self.cpu.back().copied().unwrap_or(0.0);
+        let mut rows = Vec::new();
+
+        let mut l = Line::new(w);
+        l.push(ink(MUTED), "memory");
+        l.right(
+            ink(TEXT),
+            &format!("{} / {}", gate::size(used), gate::size(state.total)),
+        );
+        rows.push(l.done());
+        let mut l = Line::new(w);
+        l.meter(frac, w, MEMORY_LEVELS);
+        rows.push(l.done());
+        rows.extend(graph(&self.memory, w, MEMORY_LEVELS));
+        let mut l = Line::new(w);
+        l.push(
+            ink(if state.low { RED } else { MUTED }),
+            &format!("{} free", gate::size(state.free)),
+        );
+        l.right(ink(MUTED), &format!("last {}", span(w)));
+        rows.push(l.done());
+        rows.push(Spans::new());
+        let mut l = Line::new(w);
+        l.push(ink(MUTED), "cpu");
+        l.right(ink(TEXT), &format!("{:.0}%", cpu * 100.0));
+        rows.push(l.done());
+        let mut l = Line::new(w);
+        l.meter(cpu, w, CPU_LEVELS);
+        rows.push(l.done());
+        rows.extend(graph(&self.cpu, w, CPU_LEVELS));
+        let mut l = Line::new(w);
+        l.right(ink(MUTED), &format!("last {}", span(w)));
+        rows.push(l.done());
+
+        let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
+        let status = vec![(ink(MUTED), format!("{threads} threads"))];
+        let rows: Rows = rows.into_iter().map(|r| (r, PANEL)).collect();
+        let h = (rows.len() + 2).min(a.h);
+        f.panel(
+            Area::new(a.x, a.y, a.w, h),
+            "machine",
+            &status,
+            VIOLET,
+            &rows,
+        );
+        let mut y = a.y + h + 1;
+
+        // The line: each waiter's place, name and wait, then its command.
+        let mut queue = Rows::new();
+        if state.held {
+            let mut l = Line::new(w);
+            l.push(
+                ink(RED),
+                &format!("held: needs {} GB free", config.min_free_gb),
+            );
+            queue.push((l.done(), PANEL));
+        }
+        for (n, (class, e)) in state.waiting.iter().enumerate() {
+            let bg = if n % 2 == 1 { STRIPE } else { PANEL };
+            for row in queue_rows(n, *class, e, w) {
+                queue.push((row, bg));
+            }
+        }
+        if bottom.saturating_sub(y) >= 2 {
+            let h = (queue.len() + 2).min(bottom - y);
+            f.panel(
+                Area::new(a.x, y, a.w, h),
+                "line",
+                &line_status(state, config),
+                VIOLET,
+                &queue,
+            );
+            y += h + 1;
+        }
+
+        // The last 24 hours, as much as fits: the busy graph and the classes first.
+        if bottom.saturating_sub(y) >= 4 {
+            let now = gate::now();
+            // The jobs running now count towards the graph's newest columns too.
+            let running = state.slots.iter().flat_map(|(_, s)| s.iter().flatten());
+            let spans = history
+                .iter()
+                .map(|d| (d.ended.saturating_sub(d.ran.as_secs()), d.ended))
+                .chain(running.map(|e| (e.since, now)));
+            let slots: usize = state
+                .slots
+                .iter()
+                .filter(|(c, _)| matches!(c, Class::Build | Class::Gpu))
+                .map(|(_, s)| s.len())
+                .sum();
+            let load = busy(spans, now, STATS_WITHIN, w, slots);
+            let rows: Rows = stats_rows(stats, &load, slots, w)
+                .into_iter()
+                .map(|r| (r, PANEL))
+                .collect();
+            let h = (rows.len() + 2).min(bottom - y);
+            let status = vec![(ink(MUTED), "last 24 h".to_string())];
+            f.panel(Area::new(a.x, y, a.w, h), "stats", &status, VIOLET, &rows);
+            y += h + 1;
+        }
+
+        // The limits, last: they rarely change.
+        if bottom.saturating_sub(y) >= 3 {
+            let rows: Rows = self
+                .limits(config)
+                .into_iter()
+                .map(|(key, value)| {
+                    let mut l = Line::new(w);
+                    l.push(ink(MUTED), &format!("{key:<12}"));
+                    l.push(ink(TEXT), &value);
+                    (l.done(), PANEL)
+                })
+                .collect();
+            let h = (rows.len() + 2).min(bottom - y);
+            f.panel(Area::new(a.x, y, a.w, h), "limits", &[], VIOLET, &rows);
+        }
+    }
+
+    /// The limits in force, as (what, value).
+    fn limits(&mut self, config: &Config) -> Vec<(&'static str, String)> {
+        let no_ceilings = self.no_ceilings.get_or_insert_with(job::ceilings).clone();
+        let mut limits = Vec::new();
+        match &no_ceilings {
+            Some(why) => limits.push(("ceilings", format!("none ({why})"))),
+            None => {
+                limits.push(("per job", format!("{} GB memory", config.mem_gb)));
+                let cpu = if config.cpu_percent > 0 && config.cpu_percent < 100 {
+                    format!("≤ {}% of all threads", config.cpu_percent)
+                } else {
+                    "no ceiling".to_string()
+                };
+                limits.push(("cpu", cpu));
+            }
+        }
+        limits.push(("compiler", format!("{} jobs per command", config.jobs)));
+        limits.push((
+            "second job",
+            format!("waits below {} GB free", config.min_free_gb),
+        ));
+        limits.push((
+            "night",
+            format!("{}:00 until {}:00", config.night_from, config.night_until),
+        ));
+        limits
+    }
+
+    /// The machine across the top, for narrower terminals: memory and CPU with their history, the limits and the
+    /// last 24 hours each on one row. Says how many rows it took.
+    fn machine_across(
+        &mut self,
+        f: &mut Frame,
+        config: &Config,
+        state: &State,
+        stats: &Stats,
+        a: Area,
+    ) -> usize {
+        let w = a.w - 4;
+        let used = state.total.saturating_sub(state.free);
+        let frac = used as f64 / state.total.max(1) as f64;
+        let cpu = self.cpu.back().copied().unwrap_or(0.0);
+        let gauge = (w / 3).clamp(10, 36);
+        let mut rows = Vec::new();
+
+        let mut l = Line::new(w);
+        l.push(ink(MUTED), "memory ");
+        l.meter(frac, gauge, MEMORY_LEVELS);
+        l.push(
+            ink(TEXT),
+            &format!("  {} / {}", gate::size(used), gate::size(state.total)),
+        );
+        l.push(
+            ink(if state.low { RED } else { MUTED }),
+            &format!("  {} free", gate::size(state.free)),
+        );
+        let spark = w.saturating_sub(l.width + 12).min(HISTORY);
+        l.right_many(&[
+            (ink(MUTED), &sparkline(&self.memory, spark)),
+            (ink(MUTED), &format!("  {:>7}", span(spark))),
+        ]);
+        rows.push(l.done());
+
+        let mut l = Line::new(w);
+        l.push(ink(MUTED), "cpu    ");
+        l.meter(cpu, gauge, CPU_LEVELS);
+        l.push(ink(TEXT), &format!("  {:>3.0}%", cpu * 100.0));
+        l.right_many(&[
+            (ink(CYAN), &sparkline(&self.cpu, spark)),
+            (ink(MUTED), &format!("  {:>7}", span(spark))),
+        ]);
+        rows.push(l.done());
+
+        // The limits, short enough for one row.
+        let no_ceilings = self.no_ceilings.get_or_insert_with(job::ceilings).clone();
+        let mut limits = vec![match &no_ceilings {
+            Some(why) => format!("no memory or CPU ceilings ({why})"),
+            None => format!("{} GB per job", config.mem_gb),
+        }];
+        if no_ceilings.is_none() && config.cpu_percent > 0 && config.cpu_percent < 100 {
+            limits.push(format!("CPU ≤ {}%", config.cpu_percent));
+        }
+        limits.push(format!("{} jobs", config.jobs));
+        limits.push(format!(
+            "a second job waits below {} GB free",
+            config.min_free_gb
+        ));
+        let mut l = Line::new(w);
+        l.push(ink(MUTED), &limits.join(" · "));
+        rows.push(l.done());
+        rows.push(stats_row(stats, w));
+
+        let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
+        let status = vec![(ink(MUTED), format!("{threads} threads"))];
+        let rows: Rows = rows.into_iter().map(|r| (r, PANEL)).collect();
+        let h = (rows.len() + 2).min(a.h);
+        f.panel(
+            Area::new(a.x, a.y, a.w, h),
+            "machine",
+            &status,
+            VIOLET,
+            &rows,
+        );
+        h
+    }
+}
+/// The header's chips: how many run and wait, free memory, and recent failures (only when there are some).
+pub(super) fn summary(
+    running: usize,
+    waiting: usize,
+    free: u64,
+    low: bool,
+    failed: usize,
+) -> Spans {
+    let mut chips = vec![
+        (format!("{running} running"), (running > 0).then_some(GREEN)),
+        (format!("{waiting} waiting"), (waiting > 0).then_some(AMBER)),
+        (format!("{} free", gate::size(free)), low.then_some(RED)),
+    ];
+    if failed > 0 {
+        chips.push((
+            format!("{failed} failed in {} min", FAILED_WITHIN / 60),
+            Some(RED),
+        ));
+    }
+    let mut spans = Spans::new();
+    for (text, color) in chips {
+        spans.push((chip(color), format!(" {text} ")));
+        spans.push((ink(TEXT), " ".to_string()));
+    }
+    spans
+}
+
+/// The line panel's status: how many wait.
+pub(super) fn line_status(state: &State, config: &Config) -> Spans {
+    if state.waiting.is_empty() {
+        return vec![(ink(MUTED), "nobody waiting".to_string())];
+    }
+    let mut status = vec![(ink(AMBER), format!("{} waiting", state.waiting.len()))];
+    if state.held {
+        status.push((
+            ink(RED),
+            format!(" · held for {} GB free", config.min_free_gb),
+        ));
+    }
+    status
+}
+
+/// The free slots of a kind, on one row: `○ 0  ○ 1  free`.
+pub(super) fn free_row(holders: &[Option<Entry>], width: usize) -> Option<Spans> {
+    let free: Vec<usize> = holders
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    if free.is_empty() {
+        return None;
+    }
+    let mut l = Line::new(width);
+    for i in free {
+        l.push(ink(GREEN), "○ ");
+        l.push(ink(MUTED), &format!("{i}  "));
+    }
+    l.push(ink(MUTED), "free");
+    Some(l.done())
+}
+
+/// Whether a kind of slot has a panel only while one of its slots is taken.
+pub(super) fn sometimes(class: Class) -> bool {
+    matches!(class, Class::Now | Class::Solo)
+}
+
+/// How many output lines each job shows: `want`, or fewer so that all jobs' lines fit in `room` rows, but at least
+/// one unless none are wanted. `has` is how many each job has to show, at most `want`.
+pub(super) fn lines_each(want: usize, has: &[usize], room: usize) -> usize {
+    let most = has.iter().copied().max().unwrap_or(0).min(want);
+    (1..=most)
+        .rev()
+        .find(|&n| has.iter().map(|&h| h.min(n)).sum::<usize>() <= room)
+        .unwrap_or(want.min(1))
+}
+
+/// A slot's holder: who and how long, the command, what its job uses, and its newest lines of output when kept.
+/// The figures sit next to the name; the command and the output lines take the width.
+pub(super) fn holder_rows(
+    e: &Entry,
+    index: usize,
+    tick: usize,
+    ceiling: u64,
+    share: Option<f64>,
+    newest: &[&str],
+    width: usize,
+) -> Vec<Spans> {
+    let mut rows = Vec::new();
+    let mut l = Line::new(width);
+    l.push(ink(ACCENT), &format!("{} ", SPINNER[tick % SPINNER.len()]));
+    l.push(ink(MUTED), &format!("slot {index}  "));
+    l.push(bold(CYAN), &format!("{:<PLACE$} ", e.place));
+    l.push(bold(TEXT), &gate::duration(e.age()));
+    rows.push(l.done());
+
+    let mut l = Line::new(width);
+    l.push(
+        ink(TEXT),
+        &format!("  {}", clip(&e.command, width.saturating_sub(2))),
+    );
+    rows.push(l.done());
+
+    match e.usage {
+        None => {
+            let mut l = Line::new(width);
+            l.push(
+                ink(MUTED),
+                "  (memory and CPU show once this fgate is the new version)",
+            );
+            rows.push(l.done());
+        }
+        Some(usage) => {
+            let now = if usage.memory > 0 {
+                usage.memory
+            } else {
+                usage.peak
+            };
+            let frac = now as f64 / ceiling.max(1) as f64;
+            let mut l = Line::new(width);
+            l.push(ink(MUTED), "  mem ");
+            l.meter(frac, (width / 4).clamp(8, 27), JOB_LEVELS);
+            l.push(
+                ink(TEXT),
+                &format!("  {} of {}", gate::size(now), gate::size(ceiling)),
+            );
+            l.push(ink(MUTED), &format!("  peak {}", gate::size(usage.peak)));
+            if let Some(share) = share {
+                l.push(ink(MUTED), "  cpu ");
+                l.push(
+                    ink(level(share, CPU_LEVELS)),
+                    &format!("{:.0}%", share * 100.0),
+                );
+            }
+            l.push(ink(MUTED), &format!("  {} procs", usage.processes));
+            rows.push(l.done());
+        }
+    }
+
+    for (i, line) in newest.iter().enumerate() {
+        let mut l = Line::new(width);
+        l.push(ink(MUTED), if i == 0 { "  › " } else { "    " });
+        l.push(ink(MUTED), &clip(line, width.saturating_sub(4)));
+        rows.push(l.done());
+    }
+    rows
+}
+
+/// A place in line on one row (no sidebar): its number, class and checkout, how long it has waited, the command.
+pub(super) fn waiting_row(n: usize, class: Class, e: &Entry, width: usize) -> Spans {
+    let mut l = Line::new(width);
+    l.push(ink(AMBER), &format!("{:>2} ", n + 1));
+    l.push(ink(MUTED), &format!("{:<6}", class.name()));
+    l.push(
+        ink(CYAN),
+        &format!("{:<PLACE$} ", clip(&e.place, PLACE - 1)),
+    );
+    l.push(ink(AMBER), &format!("{:>7}  ", gate::duration(e.age())));
+    l.push(ink(TEXT), &clip(&e.command, width.saturating_sub(l.width)));
+    l.done()
+}
+
+/// The sidebar's width for a terminal `cols` wide (at least `WIDE`): it grows by a quarter of the columns past
+/// `WIDE`, so the jobs and recent runs keep most of the extra room.
+pub(super) fn sidebar_width(cols: usize) -> usize {
+    (SIDEBAR + cols.saturating_sub(WIDE) / 4).min(SIDEBAR_MAX)
+}
+
+/// A place in line in the sidebar, on two rows: number, class, checkout and wait, then the command.
+pub(super) fn queue_rows(n: usize, class: Class, e: &Entry, width: usize) -> [Spans; 2] {
+    let mut l = Line::new(width);
+    l.push(ink(AMBER), &format!("{:>2} ", n + 1));
+    l.push(ink(MUTED), &format!("{:<6}", class.name()));
+    let wait = gate::duration(e.age());
+    l.push(
+        ink(CYAN),
+        &clip(
+            &e.place,
+            width.saturating_sub(l.width + width_of(&wait) + 1),
+        ),
+    );
+    l.right(ink(AMBER), &wait);
+    let first = l.done();
+    let mut l = Line::new(width);
+    l.push(
+        ink(MUTED),
+        &format!("   {}", clip(&e.command, width.saturating_sub(3))),
+    );
+    [first, l.done()]
+}
+
+/// Which columns the recent runs show, and how wide, for the rows shown and the room there is: the checkout and
+/// the result as wide as their longest, and the class, then the peak, left out before the command gets too
+/// little room.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RecentColumns {
+    class: bool,
+    peak: bool,
+    place: usize,
+    /// 0: no row has a result to show, and the column is left out.
+    note: usize,
+}
+
+impl RecentColumns {
+    pub(super) fn fit(runs: &[Done], width: usize) -> RecentColumns {
+        let place = runs
+            .iter()
+            .map(|d| width_of(&d.place))
+            .max()
+            .unwrap_or(0)
+            .clamp(8, PLACE);
+        let note = runs.iter().map(|d| width_of(&note(d).0)).max().unwrap_or(0);
+        let mut cols = RecentColumns {
+            class: true,
+            peak: true,
+            place,
+            note: if note > 0 { note.max(6) } else { 0 },
+        };
+        if width.saturating_sub(cols.fixed()) < COMMAND_ROOM {
+            cols.class = false;
+        }
+        if width.saturating_sub(cols.fixed()) < COMMAND_ROOM {
+            cols.peak = false;
+        }
+        cols
+    }
+
+    /// The columns before the command.
+    pub(super) fn fixed(&self) -> usize {
+        5 + 2
+            + if self.class { 6 } else { 0 }
+            + self.place
+            + 1
+            + 6
+            + if self.peak { 9 } else { 0 }
+            + 2
+            + if self.note > 0 { self.note + 2 } else { 0 }
+    }
+}
+
+/// A run's result to show: its exit code when it failed, how long it waited when that was long enough to say.
+pub(super) fn note(d: &Done) -> (String, Rgb) {
+    if d.code != 0 {
+        (format!("exit {}", d.code), RED)
+    } else if d.waited.as_secs() >= 1 {
+        (format!("waited {}", gate::duration(d.waited)), MUTED)
+    } else {
+        (String::new(), MUTED)
+    }
+}
+
+/// The recent runs' column names, over `recent_row`'s columns.
+pub(super) fn recent_heading(cols: &RecentColumns, width: usize) -> Spans {
+    let mut text = format!("{:>4}   ", "WHEN");
+    if cols.class {
+        text += &format!("{:<6}", "CLASS");
+    }
+    text += &format!("{:<w$} {:>6}", "CHECKOUT", "RAN", w = cols.place);
+    if cols.peak {
+        text += &format!("{:>9}", "PEAK");
+    }
+    text += "  ";
+    if cols.note > 0 {
+        text += &format!("{:<w$}  ", "RESULT", w = cols.note);
+    }
+    text += "COMMAND";
+    let mut l = Line::new(width);
+    l.push(ink(MUTED), &text);
+    l.done()
+}
+
+/// A finished run: how long ago, how it ended, its class and checkout, run time and peak memory, the exit code or
+/// the wait, then the command, which takes the rest of the width.
+pub(super) fn recent_row(d: &Done, now: u64, cols: &RecentColumns, width: usize) -> Spans {
+    let mut l = Line::new(width);
+    let ago = Duration::from_secs(now.saturating_sub(d.ended));
+    l.push(ink(MUTED), &format!("{:>4} ", short_age(ago)));
+    if d.code == 0 {
+        l.push(ink(GREEN), "✓ ");
+    } else {
+        l.push(bold(RED), "✗ ");
+    }
+    if cols.class {
+        l.push(ink(MUTED), &format!("{:<6}", d.class));
+    }
+    l.push(
+        ink(TEXT),
+        &format!("{:<w$} ", clip(&d.place, cols.place), w = cols.place),
+    );
+    l.push(ink(MUTED), &format!("{:>6}", gate::duration(d.ran)));
+    if cols.peak {
+        let peak = if d.peak > 0 {
+            gate::size(d.peak)
+        } else {
+            String::new()
+        };
+        l.push(ink(MUTED), &format!("{peak:>9}"));
+    }
+    l.push(ink(MUTED), "  ");
+    if cols.note > 0 {
+        let (text, color) = note(d);
+        l.push(ink(color), &format!("{text:<w$}  ", w = cols.note));
+    }
+    l.push(ink(TEXT), &clip(&d.command, width.saturating_sub(l.width)));
+    l.done()
+}
+
+/// `40s`, `12m`, `3h`, `2d`.
+pub(super) fn short_age(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn done(code: i32, waited: u64, command: &str) -> Done {
+        Done {
+            ended: 1_000,
+            class: "build".into(),
+            place: "spaceport-stage7".into(),
+            command: command.into(),
+            ran: Duration::from_secs(68),
+            waited: Duration::from_secs(waited),
+            peak: 11 << 30,
+            code,
+        }
+    }
+
+    const LONG: &str = "python -I C:/Users/alexander/.claude/jobs/2233184a/tmp/shots.py C:/Users/alexander/.claude/jobs/2233184a/out";
+
+    #[test]
+    fn recent_rows_sit_under_their_headings_and_fit() {
+        let runs = [done(101, 0, LONG), done(0, 0, LONG), done(0, 156, LONG)];
+        for width in [76, 106, 206] {
+            let cols = RecentColumns::fit(&runs, width);
+            let heading = shown(&recent_heading(&cols, width));
+            let rows: Vec<String> = runs
+                .iter()
+                .map(|d| shown(&recent_row(d, 1_032, &cols, width)))
+                .collect();
+            for row in rows.iter().chain([&heading]) {
+                assert!(width_of(row) <= width, "{width}: {row}");
+                assert!(!row.contains("ago"), "{row}");
+            }
+            for row in &rows {
+                assert_eq!(at(row, "python"), at(&heading, "COMMAND"), "{row}");
+                assert_eq!(at(row, "spaceport"), at(&heading, "CHECKOUT"), "{row}");
+            }
+            assert_eq!(at(&rows[0], "exit 101"), at(&heading, "RESULT"));
+            assert_eq!(at(&rows[2], "waited 2m36s"), at(&heading, "RESULT"));
+        }
+        let wide = RecentColumns::fit(&runs, 206);
+        assert_eq!(
+            wide,
+            RecentColumns {
+                class: true,
+                peak: true,
+                place: 16,
+                note: 12
+            }
+        );
+        let row = shown(&recent_row(&runs[1], 1_032, &wide, 206));
+        assert!(
+            row.starts_with(" 32s ✓ build spaceport-stage7  1m08s  11.0 GB  "),
+            "{row}"
+        );
+        assert!(row.ends_with(LONG), "{row}");
+        // Narrow: the class goes first, then the peak.
+        let narrow = RecentColumns::fit(&runs, 76);
+        assert!(!narrow.class && !narrow.peak, "{narrow:?}");
+        let middle = RecentColumns::fit(&runs, 100);
+        assert!(!middle.class && middle.peak, "{middle:?}");
+    }
+
+    #[test]
+    fn the_sidebar_grows_with_the_terminal_up_to_a_limit() {
+        assert_eq!(sidebar_width(WIDE), SIDEBAR);
+        assert_eq!(sidebar_width(WIDE + 40), SIDEBAR + 10);
+        assert_eq!(sidebar_width(400), SIDEBAR_MAX);
+    }
+
+    #[test]
+    fn the_result_column_goes_when_no_run_has_one() {
+        let runs = [done(0, 0, "cargo build")];
+        let cols = RecentColumns::fit(&runs, 206);
+        assert_eq!(cols.note, 0);
+        assert!(!shown(&recent_heading(&cols, 206)).contains("RESULT"));
+    }
+
+    #[test]
+    fn the_summary_shows_failures_only_when_there_are_some() {
+        let text = |s: Spans| shown(&s);
+        assert_eq!(
+            text(summary(3, 0, 34 << 30, false, 0)),
+            " 3 running   0 waiting   34.0 GB free  "
+        );
+        let busy = summary(2, 1, 3 << 30, true, 2);
+        assert!(text(busy.clone()).contains(" 2 failed in 10 min "));
+        // Waiting and low memory are tinted; nothing waiting is a plain chip.
+        assert_eq!(busy[2].0.fg, AMBER);
+        assert_eq!(busy[4].0.fg, RED);
+        assert_eq!(summary(0, 0, 0, false, 0)[2].0, chip(None));
+    }
+
+    #[test]
+    fn holder_rows_keep_the_figures_together_and_show_the_newest_lines() {
+        let e = Entry {
+            since: gate::now() - 61,
+            pid: 1,
+            place: "geothermal".into(),
+            command: LONG.into(),
+            usage: Some(crate::sys::Usage {
+                memory: 401 << 20,
+                peak: 2 << 30,
+                cpu: 0,
+                processes: 9,
+            }),
+        };
+        for width in [76, 106, 206] {
+            let rows: Vec<String> = holder_rows(
+                &e,
+                0,
+                0,
+                16 << 30,
+                Some(0.11),
+                &["Compiling bevy_render v0.15.1", " Finished", "  Running x"],
+                width,
+            )
+            .iter()
+            .map(shown)
+            .collect();
+            assert_eq!(rows.len(), JOB_ROWS + 3);
+            for row in &rows {
+                assert!(width_of(row) <= width, "{width}: {row}");
+            }
+            // The time stays next to the name, not at the far edge.
+            assert!(
+                rows[0].contains("geothermal           1m01s"),
+                "{}",
+                rows[0]
+            );
+            assert_eq!(rows[3], "  › Compiling bevy_render v0.15.1");
+            assert_eq!(rows[4], "     Finished");
+            assert_eq!(rows[5], "      Running x");
+        }
+        let wide = holder_rows(&e, 0, 0, 16 << 30, None, &[], 206);
+        assert_eq!(wide.len(), JOB_ROWS);
+        assert_eq!(shown(&wide[1]), format!("  {LONG}"));
+    }
+
+    #[test]
+    fn jobs_show_fewer_lines_when_the_terminal_is_short() {
+        assert_eq!(lines_each(3, &[3, 3], 6), 3);
+        assert_eq!(lines_each(3, &[3, 3], 5), 2);
+        // A job with less to show leaves its room to the others.
+        assert_eq!(lines_each(3, &[3, 1], 4), 3);
+        // Never fewer than one, unless none are wanted.
+        assert_eq!(lines_each(3, &[3, 3], 0), 1);
+        assert_eq!(lines_each(0, &[0, 0], 9), 0);
+        assert_eq!(lines_each(usize::MAX, &[200], 50), 50);
+    }
+
+    #[test]
+    fn free_slots_share_one_row() {
+        let holders = [None, Some(entry("x", 5)), None];
+        assert_eq!(shown(&free_row(&holders, 40).unwrap()), "○ 0  ○ 2  free");
+        assert!(free_row(&[Some(entry("x", 5))], 40).is_none());
+    }
+
+    fn entry(place: &str, age: u64) -> Entry {
+        Entry {
+            since: gate::now() - age,
+            pid: 1,
+            place: place.into(),
+            command: LONG.into(),
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn waiting_rows_fit() {
+        let e = entry("a-checkout-with-a-very-long-name", 95);
+        for width in [36, 76, 206] {
+            let row = shown(&waiting_row(0, Class::Build, &e, width));
+            assert!(width_of(&row) <= width, "{width}: {row}");
+        }
+        let row = shown(&waiting_row(0, Class::Build, &e, 206));
+        assert!(
+            row.starts_with(" 1 build a-checkout-with-a-…    1m35s  python"),
+            "{row}"
+        );
+        let [first, second] = queue_rows(0, Class::Build, &e, 34);
+        assert_eq!(shown(&first), " 1 build a-checkout-with-a-… 1m35s");
+        assert_eq!(width_of(&shown(&second)), 34);
+        assert!(shown(&second).starts_with("   python -I"));
+    }
+}
